@@ -15,7 +15,7 @@ from modules.portfolio import (
     add_trade, load_portfolio, save_portfolio,
     get_cash, update_cash, get_positions, save_positions,
     get_futures_positions, open_futures_position, close_futures_position,
-    get_portfolio_summary
+    get_portfolio_summary, mode_state_path
 )
 from config_loader import get_binance_client, get_futures_client, get_pair_config, config
 import json
@@ -24,12 +24,9 @@ import time as _time   # `time` is shadowed by datetime.time above
 from modules.order_manager import SpotOrderManager
 from modules import market_gate, trend_hold
 
-PENDING_ORDERS_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                   'pending_orders.json')
-BREAKER_STATE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                  'breaker_state.json')
-MANUAL_STATE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                 'manual_state.json')
+PENDING_ORDERS_FILE = mode_state_path('pending_orders.json')
+BREAKER_STATE_FILE = mode_state_path('breaker_state.json')
+MANUAL_STATE_FILE = mode_state_path('manual_state.json')
 
 # ============================================================================
 # SETUP LOGGING

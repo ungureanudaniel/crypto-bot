@@ -165,15 +165,19 @@ def main() -> int:
 
     # ---- 6. leftover state -----------------------------------------------------
     root = os.path.dirname(os.path.abspath(__file__))
+    portfolio_name = 'portfolio_live.json' if mode == 'live' else 'portfolio.json'
     try:
-        pf = json.load(open(os.path.join(root, 'portfolio.json')))
+        pf = json.load(open(os.path.join(root, portfolio_name)))
         n = len(pf.get('positions', {})) + len(pf.get('futures_positions', {}))
-        record('PASS' if n == 0 else 'WARN', 'positions recorded in portfolio.json',
+        record('PASS' if n == 0 else 'WARN', f'positions recorded in {portfolio_name}',
                str(n) + ('' if n == 0 else ' - make sure they match what the exchange holds'))
     except Exception as e:
-        record('WARN', 'portfolio.json', str(e)[:80])
-    for name, what in (('pending_orders.json', 'unfinished entry/exit orders'),
-                       ('breaker_state.json', 'circuit-breaker peak equity / state')):
+        record('WARN', portfolio_name, str(e)[:80])
+    state_files = (('pending_orders.json', 'unfinished entry/exit orders'),
+                   ('breaker_state.json', 'circuit-breaker peak equity / state'))
+    if mode == 'live':
+        state_files = tuple((name.replace('.json', '_live.json'), what) for name, what in state_files)
+    for name, what in state_files:
         p = os.path.join(root, name)
         if os.path.exists(p):
             try:

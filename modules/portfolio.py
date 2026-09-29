@@ -14,10 +14,6 @@ from typing import Dict, Optional, List, Mapping, Any
 
 logger = logging.getLogger(__name__)
 
-# Anchor portfolio file to the module's directory, not the working directory
-PORTFOLIO_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "portfolio.json")
-HISTORY_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "history.json")
-
 # Lock to prevent race conditions from concurrent read-modify-write operations
 _portfolio_lock = threading.RLock()
 
@@ -27,6 +23,18 @@ _portfolio_lock = threading.RLock()
 from config_loader import config
 CONFIG = config.config
 TRADING_MODE = CONFIG.get('trading_mode', 'paper').lower()
+
+def mode_state_path(filename: str, trading_mode: Optional[str] = None) -> str:
+    """Return a mode-specific path for live state; keep existing testnet/paper paths."""
+    mode = (trading_mode or TRADING_MODE).lower()
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if mode == 'live':
+        name, extension = os.path.splitext(filename)
+        filename = f"{name}_live{extension}"
+    return os.path.join(root, filename)
+
+PORTFOLIO_FILE = mode_state_path("portfolio.json")
+HISTORY_FILE = mode_state_path("history.json")
 
 # -------------------------------------------------------------------
 # CORE FILE OPERATIONS

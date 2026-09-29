@@ -16,6 +16,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from test_limit_orders import make_engine
 import config_loader
+from modules.portfolio import mode_state_path
+
+
+def test_live_state_paths_are_separate_from_testnet_state():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    assert mode_state_path('portfolio.json', 'live') == os.path.join(root, 'portfolio_live.json')
+    assert mode_state_path('portfolio.json', 'testnet') == os.path.join(root, 'portfolio.json')
+    assert mode_state_path('pending_orders.json', 'live') == os.path.join(root, 'pending_orders_live.json')
 
 
 # ---------------------------------------------------------------- symbol filtering
