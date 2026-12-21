@@ -321,11 +321,32 @@ def test_a_dip_buy_is_not_sold_because_the_20_day_low_is_above_it():
     try:
         for level, price, expected in ((98.0, 95.5, 90.0), (94.0, 95.5, 90.0), (98.0, 110.0, 98.0)):
             th.exit_level = lambda *a, **k: level
-            pos = {'entry_price': 95.0, 'stop_loss': 90.0, 'signal_type': 'manual', 'trail_in_profit': True}
+            pos = {'entry_price': 95.0, 'stop_loss': 90.0, 'signal_type': 'manual'}
             out, _ = th.evaluate_exit(pos, price, df, cfg)
             assert not out and pos['stop_loss'] == expected, (level, price, pos['stop_loss'])
     finally:
         th.exit_level = real
+
+
+def test_a_dip_bought_on_binance_keeps_its_stop_too():
+    with trading() as x:
+        x.ex.user_buy(1.0, 100.0)
+        x.eng.sync_manual_positions(force=True)
+        pos = x.eng.open_positions[SYMBOL]
+        stop, real = pos['stop_loss'], th.exit_level
+        df = pd.DataFrame({'high': [104.0], 'low': [99.0], 'close': [100.0]})
+        try:
+            for level, price, expected in ((101.0, 99.5, stop), (99.0, 99.5, stop), (103.0, 110.0, 103.0)):
+                th.exit_level = lambda *a, **k: level
+                out, _ = th.evaluate_exit(pos, price, df, {})
+                assert pos['signal_type'] == 'manual_adopted' and not out and pos['stop_loss'] == expected
+            assert th.evaluate_exit(pos, 102.0, df, {})[0], "a real stop hit must still sell"
+            auto = {'entry_price': 100.0, 'stop_loss': 90.0, 'signal_type': 'trend_hold'}
+            th.exit_level = lambda *a, **k: 95.0
+            th.evaluate_exit(auto, 98.0, df, {})
+            assert auto['stop_loss'] == 95.0, "automatic trades keep the normal rule"
+        finally:
+            th.exit_level = real
 
 
 def test_the_old_double_buying_limitbuy_is_gone():

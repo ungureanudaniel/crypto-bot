@@ -1004,7 +1004,7 @@ class TradingEngine:
         logger.info(f"🛡️ Adopted {symbol}: {qty} @ {entry:.6f} (now {price:.6f}), stop {stop:.6f} [{source}]")
         self._notify(f"🛡️ <b>Adopted your {symbol}</b> ({source})\n"
                      f"{qty:.6g} coins, entry ~${entry:,.4f} ({pnl_pct:+.1f}% now)\n"
-                     f"Stop ${stop:,.4f} ({(stop / price - 1) * 100:+.1f}%), trailing up as it rises. "
+                     f"Stop ${stop:,.4f} ({(stop / price - 1) * 100:+.1f}%), trailing up once in profit. "
                      f"/setstop {symbol.split('/')[0]} PRICE to change it.")
         self._place_protection(symbol)
         return True
@@ -1324,7 +1324,7 @@ class TradingEngine:
             pos['amount'], pos['value'] = total, total * avg
         else:
             pos = self._build_position(symbol, 'long', qty, avg, b['stop'], b['target'], 'manual', b['atr'])
-            pos.update(oco=None, initial_stop=b['stop'], trail_in_profit=True)
+            pos.update(oco=None, initial_stop=b['stop'])
             self.open_positions[symbol] = pos
         save_positions_to_file(self.open_positions)
         add_trade({'symbol': symbol, 'action': 'open', 'side': 'long', 'amount': qty, 'price': avg,

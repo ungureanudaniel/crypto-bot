@@ -1042,7 +1042,7 @@ HELP_TEXT = """<b>🤖 Commands</b>
 /breaker - circuit breaker details
 
 <b>Your manual trades</b> (the bot guards them)
-Buy on the exchange as usual: within ~2 min the bot adopts new coins, works out your entry, puts an exchange-side stop under them and trails it up. Coins already in the account are left alone until you /adopt them.
+Buy on the exchange as usual: within ~2 min the bot adopts new coins, works out your entry, puts an exchange-side stop under them and trails it up once you are in profit. Coins already in the account are left alone until you /adopt them.
 /trade - buy with buttons: coin, amount, price, confirm
 /buy SYMBOL USD [@PRICE] [STOP] - the same in one line (<code>/buy ETH 100 @1469</code>)
 /limitbuy SYMBOL AMOUNT PRICE [STOP] [TARGET] - amount in coins

@@ -151,7 +151,7 @@ def evaluate_exit(position: dict, price: float, df: Optional[pd.DataFrame],
         position['stop_loss'] = stop
     else:
         level = exit_level(df, cfg) if df is not None else None
-        if position.get('trail_in_profit') and level is not None and not entry < level < price:
+        if position.get('signal_type') in MANUAL_TYPES and level is not None and not entry < level < price:
             level = None        # a dip buy sits near (or under) the old lows: raising the stop there sells it at once
         if level is not None and level > stop:
             stop = level
