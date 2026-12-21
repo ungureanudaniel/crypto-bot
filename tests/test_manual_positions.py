@@ -261,23 +261,19 @@ def test_setstop_moves_the_stop_up_and_down_on_the_exchange():
         assert 'below the current price' in u.message.sent[-1][0]
 
 
-def test_buy_command_asks_first_then_places_a_limit_order_and_protects_it_on_fill():
+def test_buy_command_asks_first_then_buys_and_protects_at_once():
     eng, ex, clock = manual_engine()
     with with_engine(eng):
         u = update()
         run(tg.cmd_buy(u, ctx('eth', '150', '4%')))
-        assert not eng.pending_entries                                # nothing yet: waiting for confirmation
+        assert not eng.waiting_buys and not ex.orders                 # nothing yet: waiting for confirmation
         markup = u.message.sent[-1][1]['reply_markup']
         yes = [b for row in markup.inline_keyboard for b in row][0]
         assert 'Buy ~$150' in u.message.sent[-1][0] and '-4.0%' in u.message.sent[-1][0]
 
         cb = cb_update(yes.callback_data)
         run(tg.on_confirm(cb, ctx()))
-        assert SYMBOL in eng.pending_entries and 'Buy order placed' in cb.callback_query.edits[-1]
-        for _ in range(3):                                            # the entry limit walks up to the ask and fills
-            clock.advance(61)
-            eng.manage_orders()
-        eng.manage_orders()
+        assert 'finished' in cb.callback_query.edits[-1]               # priced just over the ask: fills at once
         pos = eng.open_positions[SYMBOL]
         assert pos['signal_type'] == 'manual' and pos['take_profit'] == 0.0
         (order,) = stop_orders(ex)                                    # protected the moment it filled
@@ -300,7 +296,7 @@ def test_buy_command_validates_input_and_can_be_declined():
         run(tg.cmd_buy(u, ctx('eth', '100')))
         no = [b for row in u.message.sent[-1][1]['reply_markup'].inline_keyboard for b in row][1]
         run(tg.on_confirm(cb_update(no.callback_data), ctx()))
-        assert not eng.pending_entries
+        assert not eng.waiting_buys and not ex.orders
 
 
 def test_status_and_help_mention_the_manual_features():

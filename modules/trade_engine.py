@@ -250,6 +250,7 @@ class TradingEngine:
         self._lock = threading.RLock()
         self.pending_entries = {}   # symbol -> entry order state (limit buy being repriced)
         self.pending_exits = {}     # symbol -> {'st': exit order state, 'reason': str}
+        self.waiting_buys = {}      # 'ETHUSDC:123' -> a manual limit buy resting on the exchange
         self.order_manager = None
         if (self.trading_mode in ('live', 'testnet') and self.binance_client
                 and self.config.get('use_limit_orders', True)):
@@ -881,7 +882,8 @@ class TradingEngine:
     def _save_pending(self):
         try:
             with open(PENDING_ORDERS_FILE, 'w') as f:
-                json.dump({'entries': self.pending_entries, 'exits': self.pending_exits}, f)
+                json.dump({'entries': self.pending_entries, 'exits': self.pending_exits,
+                           'waiting_buys': self.waiting_buys}, f)
         except Exception as e:
             logger.error(f"❌ Could not save pending orders: {e}")
 
@@ -892,6 +894,7 @@ class TradingEngine:
                     data = json.load(f)
                 self.pending_entries = data.get('entries', {})
                 self.pending_exits = data.get('exits', {})
+                self.waiting_buys = data.get('waiting_buys', {})
                 logger.info(f"📂 Restored {len(self.pending_entries)} pending entries, "
                             f"{len(self.pending_exits)} pending exits")
         except Exception as e:
@@ -1047,6 +1050,7 @@ class TradingEngine:
         except Exception as e:
             logger.warning(f"⚠️ Could not read balances for manual-trade sync: {e}")
             return
+        moving = self._waiting_buys_moving()               # filled since we last looked: count them next time
 
         om = self.order_manager
         ignore = {a.upper() for a in self.config.get('adopt_ignore', [])}
@@ -1058,7 +1062,7 @@ class TradingEngine:
 
         for symbol in self.symbols:
             base = symbol.split('/')[0]
-            if symbol in self.pending_entries or symbol in self.pending_exits:
+            if symbol in self.pending_entries or symbol in self.pending_exits or symbol in moving:
                 continue
             try:
                 held = balances.get(base, 0.0)
@@ -1067,7 +1071,7 @@ class TradingEngine:
                     self._reconcile_position(symbol, pos, held)
                     pos = self.open_positions.get(symbol)
                 tracked = pos['amount'] if pos else 0.0
-                untracked = max(0.0, held - tracked)
+                untracked = max(0.0, held - tracked - self._unregistered_qty(symbol))
                 baseline = self._manual_baseline.get(symbol, 0.0)
 
                 if base.upper() in ignore:
@@ -1113,7 +1117,7 @@ class TradingEngine:
         """User asked to protect the coins we are currently ignoring (or any untracked balance)."""
         held = self._balances_total().get(symbol.split('/')[0], 0.0)
         tracked = self.open_positions[symbol]['amount'] if symbol in self.open_positions else 0.0
-        qty = held - tracked
+        qty = held - tracked - self._unregistered_qty(symbol)
         price = self.order_manager.last_price(symbol)
         if qty * price < float(self.config.get('adopt_min_usd', 15)):
             return f"Nothing to adopt: no untracked {symbol.split('/')[0]} above ${self.config.get('adopt_min_usd', 15)}."
@@ -1176,27 +1180,219 @@ class TradingEngine:
         return (f"Stop for {symbol} set to ${stop:,.4f} ({(stop / price - 1) * 100:+.1f}%)." if ok
                 else f"Stop saved at ${stop:,.4f} but the exchange order failed - retrying every minute.")
 
-    def manual_buy_preview(self, symbol: str, usd: float, stop: Optional[float] = None) -> Dict:
+    # ------------------------------------------------------------------
+    # MANUAL BUYS: one limit buy on the exchange. "Now" is priced just above the ask, so it fills at once
+    # but can never pay much more; with a price it waits there until it fills or is cancelled. The stop is
+    # decided up front and placed as soon as coins arrive (also for partial fills worth protecting).
+    # ------------------------------------------------------------------
+    BUY_NOW_SECONDS = 180
+    MIN_BUY_USD = 10.0
+    PARTIAL_FILL_USD = 15.0
+
+    def buy_plan(self, symbol: str, usd: float, price: Optional[float] = None,
+                 stop: Optional[float] = None, target: Optional[float] = None) -> Dict:
+        """Everything the user should see before confirming, or {'error': text}. Places nothing."""
         om = self.order_manager
         bid, ask = om.book(symbol)
-        auto_stop, atr = self._manual_stop(symbol, ask)
-        stop = stop if stop else auto_stop
-        if not 0 < stop < ask:
-            return {'error': f"The stop must be below the price (${ask:,.4f})."}
-        return {'price': ask, 'qty': usd / ask, 'stop': stop, 'stop_pct': (stop / ask - 1) * 100, 'atr': atr,
-                'usd': usd}
+        waiting = price is not None and price < ask
+        if price is not None and not ask * 0.5 <= price <= ask * 1.005:
+            return {'error': f"${price:,.4f} is too far from the current price (${ask:,.4f}). Is that a typo?"}
+        limit = float(om._round_price(symbol, price if waiting else ask * 1.001, up=not waiting))
+        auto_stop, atr = self._manual_stop(symbol, limit)
+        stop = stop or auto_stop
+        if not 0 < stop < limit:
+            return {'error': f"The stop must be below the price (${limit:,.4f})."}
+        if target and not target > limit:
+            return {'error': f"The target must be above the price (${limit:,.4f})."}
+        if not usd >= self.MIN_BUY_USD:
+            return {'error': f"That buy is too small. The minimum is ${self.MIN_BUY_USD:.0f}."}
+        cash = self.get_cash_balance(symbol.split('/')[1])
+        if usd > cash * (1 + 1e-9):
+            return {'error': f"Not enough free cash: this needs ${usd:,.2f} and you have ${cash:,.2f}."}
+        qty = om.round_qty_down(symbol, usd / limit * (1 + 1e-9))
+        if qty * min(limit, stop) < om.min_notional(symbol):
+            return {'error': "That buy is too small for Binance to accept a stop on it. Use a larger amount."}
+        plan = {'symbol': symbol, 'usd': qty * limit, 'price': limit, 'qty': qty, 'stop': stop, 'atr': atr,
+                'own_stop': stop, 'target': target or 0.0, 'waiting': waiting, 'now': ask, 'joins': False}
+        pos = self.open_positions.get(symbol)
+        if pos and limit > (pos.get('stop_loss') or 0):    # it will be added to what we already manage
+            plan.update(joins=True, stop=pos.get('stop_loss') or 0.0, target=pos.get('take_profit') or 0.0)
+        fee = float(self.config.get('spot_fee', 0.001))
+        plan['stop_pct'] = (plan['stop'] / (limit if waiting else ask) - 1) * 100
+        plan['loss'] = qty * (limit - plan['stop']) + qty * (limit + plan['stop']) * fee
+        return plan
 
-    def manual_buy(self, symbol: str, usd: float, stop: Optional[float] = None) -> str:
-        """Limit-buy (repriced toward the ask) with an automatic stop the moment it fills."""
-        pv = self.manual_buy_preview(symbol, usd, stop)
-        if 'error' in pv:
-            return pv['error']
-        if symbol in self.open_positions or symbol in self.pending_entries:
-            return f"Already have {symbol} (or an order for it). Use /close first, or buy it on the exchange and I will add to it."
-        ok = self._submit_limit_entry(symbol, pv['price'], pv['qty'], pv['stop'], 0.0, 'manual', pv['atr'])
-        return (f"Buy order placed for ~${usd:,.0f} of {symbol} with a stop at ${pv['stop']:,.4f}. "
-                f"You will get a message when it fills and the stop is on." if ok
-                else "The buy order could not be placed - check /orders and the logs.")
+    def place_buy(self, symbol: str, usd: float, price: Optional[float] = None, stop: Optional[float] = None,
+                  target: Optional[float] = None, max_price: Optional[float] = None) -> str:
+        """Place ONE limit buy and remember its stop. Returns text for the user."""
+        om = self.order_manager
+        with self._lock:
+            plan = self.buy_plan(symbol, usd, price, stop, target)
+            if 'error' in plan:
+                return plan['error']
+            if max_price and plan['price'] > max_price:
+                return f"The price moved up to ${plan['now']:,.4f} while you were deciding. Nothing was bought."
+            try:
+                resp = om._signed(self.binance_client.order_limit_buy, symbol=om.sym(symbol),
+                                  quantity=f"{plan['qty']:.8f}".rstrip('0').rstrip('.'),
+                                  price=f"{plan['price']:.8f}".rstrip('0').rstrip('.'))
+            except Exception as e:
+                logger.error(f"❌ Manual buy {symbol}: {e}")
+                return f"The order was not confirmed by Binance ({str(e)[:100]}). Check /orders before trying again."
+            oid, now = resp['orderId'], _time.time()
+            key = f"{om.sym(symbol)}:{oid}"
+            self.waiting_buys[key] = {
+                'symbol': symbol, 'order_id': oid, 'qty': plan['qty'], 'price': plan['price'],
+                'stop': plan['own_stop'], 'target': target or 0.0, 'atr': plan['atr'],
+                'expires': None if plan['waiting'] else now + self.BUY_NOW_SECONDS,
+                'seen': 0.0, 'quote': 0.0, 'net': 0.0,                    # filled so far, on the exchange
+                'reg_gross': 0.0, 'reg_quote': 0.0, 'reg_net': 0.0}       # the part already in a position
+            self._save_pending()
+            logger.info(f"🛒 Manual buy {symbol}: {plan['qty']} @ {plan['price']} (order {oid})")
+            self._manage_waiting_buys()                    # a "now" buy has normally filled already
+            if key not in self.waiting_buys:
+                return f"Order {oid} for {symbol} is finished. See /positions for what you hold and its stop."
+        base = symbol.split('/')[0]
+        if plan['waiting']:
+            return (f"Waiting to buy {plan['qty']:.6g} {base} at ${plan['price']:,.4f} (order {oid}). "
+                    f"The stop goes on when it fills. Cancel it from /orders.")
+        return (f"Buying {plan['qty']:.6g} {base} at up to ${plan['price']:,.4f} (order {oid}). "
+                f"Anything not filled in 3 minutes is cancelled.")
+
+    def _waiting_buys_moving(self) -> set:
+        """Symbols whose waiting buy has filled further than we have recorded (or can't be read)."""
+        out = set()
+        for b in self.waiting_buys.values():
+            try:
+                od = self.binance_client.get_order(symbol=b['symbol'].replace('/', ''), orderId=b['order_id'])
+                if float(od['executedQty']) != b['seen']:
+                    out.add(b['symbol'])
+            except Exception:
+                out.add(b['symbol'])
+        return out
+
+    def _unregistered_qty(self, symbol: str) -> float:
+        """Coins that arrived from waiting buys but are not in a position yet (small partial fills)."""
+        return sum(max(0.0, b['net'] - b['reg_net']) for b in self.waiting_buys.values() if b['symbol'] == symbol)
+
+    def _manage_waiting_buys(self):
+        om = self.order_manager
+        for key, b in list(self.waiting_buys.items()):
+            symbol, flat = b['symbol'], om.sym(b['symbol'])
+            try:
+                od = self.binance_client.get_order(symbol=flat, orderId=b['order_id'])
+                if od['status'] in ('NEW', 'PARTIALLY_FILLED') and b['expires'] is not None and _time.time() >= b['expires']:
+                    om._signed(self.binance_client.cancel_order, symbol=flat, orderId=b['order_id'])
+                    od = self.binance_client.get_order(symbol=flat, orderId=b['order_id'])
+                gross = float(od['executedQty'])
+                if gross > b['seen']:
+                    base = symbol.split('/')[0]
+                    fee = sum(float(t['commission']) for t in
+                              self.binance_client.get_my_trades(symbol=flat, orderId=b['order_id'])
+                              if t.get('commissionAsset') == base)
+                    b.update(seen=gross, quote=float(od['cummulativeQuoteQty']), net=gross - fee)
+                    self._save_pending()
+            except Exception as e:
+                logger.error(f"❌ Waiting buy {key}: {e}")
+                continue
+            done = od['status'] not in ('NEW', 'PARTIALLY_FILLED')
+            new = b['net'] - b['reg_net']
+            if new > 0 and (done or new * b['price'] >= self.PARTIAL_FILL_USD):
+                if symbol in self.pending_entries or symbol in self.pending_exits:
+                    continue                               # the bot is mid-order in this coin: next minute
+                avg = (b['quote'] - b['reg_quote']) / (b['seen'] - b['reg_gross'])
+                if new * avg >= 5 or symbol in self.open_positions:
+                    if not self._register_manual_fill(symbol, new, avg, b):
+                        continue
+                b.update(reg_net=b['net'], reg_gross=b['seen'], reg_quote=b['quote'])
+            if done:
+                del self.waiting_buys[key]
+                if b['seen'] <= 0:
+                    self._notify(f"⌛ Your buy of <b>{symbol}</b> at ${b['price']:,.4f} ended without filling.")
+            self._save_pending()
+
+    def _register_manual_fill(self, symbol: str, qty: float, avg: float, b: dict) -> bool:
+        """Put bought coins under management with a stop. False = could not yet, try again next minute."""
+        om, pos = self.order_manager, self.open_positions.get(symbol)
+        if pos:
+            if pos.get('oco'):
+                if om.cancel_protection(symbol, pos['oco']) != 'cancelled':
+                    return False                           # the old stop just filled, or the cancel failed
+                pos['oco'] = None
+            total = pos['amount'] + qty
+            pos['entry_price'] = (pos['entry_price'] * pos['amount'] + avg * qty) / total
+            pos['amount'], pos['value'] = total, total * avg
+        else:
+            pos = self._build_position(symbol, 'long', qty, avg, b['stop'], b['target'], 'manual', b['atr'])
+            pos.update(oco=None, initial_stop=b['stop'], trail_in_profit=True)
+            self.open_positions[symbol] = pos
+        save_positions_to_file(self.open_positions)
+        add_trade({'symbol': symbol, 'action': 'open', 'side': 'long', 'amount': qty, 'price': avg,
+                   'stop_loss': pos['stop_loss'], 'take_profit': pos.get('take_profit') or 0.0,
+                   'mode': self.trading_mode, 'signal_type': 'manual', 'quote_currency': symbol.split('/')[1]})
+        self._place_protection(symbol)
+        stop_on = (f"🛡️ Stop ${pos['stop_loss']:,.4f} is on." if pos.get('oco')
+                   else "⚠️ The stop is NOT on yet, check /positions.")
+        self._notify(f"🛒 <b>Bought {qty:.6g} {symbol}</b> at ${avg:,.4f}\n{stop_on}")
+        return True
+
+    def sell_part(self, symbol: str, fraction: float = 0.5) -> str:
+        """Sell part of a position at market and put the stop back under the rest."""
+        om = self.order_manager
+        with self._lock:
+            pos = self.open_positions.get(symbol)
+            if not pos or not om:
+                return f"No managed position in {symbol}."
+            if symbol in self.pending_exits:
+                return f"{symbol} is already being sold."
+            price, qty = om.last_price(symbol), om.round_qty_down(symbol, pos['amount'] * fraction)
+            rest, smallest = pos['amount'] - qty, om.min_notional(symbol) * 1.1
+            if qty * price < smallest or rest * min(price, pos['stop_loss'] or price) < smallest:
+                return f"The {symbol} position is too small to split. Sell all of it instead."
+            if pos.get('oco'):
+                res = om.cancel_protection(symbol, pos['oco'])
+                if res != 'cancelled':
+                    return (f"{symbol}'s stop had just filled, so there is nothing to split." if res == 'done'
+                            else f"Could not move the stop on {symbol}, so nothing was sold. Try again.")
+                pos['oco'] = None
+            sold, problem = None, ''
+            try:
+                sold = om.market_sell(symbol, qty)
+            except Exception as e:
+                logger.error(f"❌ Partial sell {symbol}: {e}")
+                problem = f" ({str(e)[:80]})"
+            if sold and sold['qty'] > 0:
+                entry, got = pos['entry_price'], sold['avg_price']
+                pos['amount'] -= sold['qty']
+                pos['value'] = pos['amount'] * got
+                add_trade({'symbol': symbol, 'action': 'close', 'side': 'long', 'amount': sold['qty'],
+                           'entry_price': entry, 'exit_price': got, 'pnl': (got - entry) * sold['qty'],
+                           'pnl_pct': (got / entry - 1) * 100, 'reason': 'manual_partial', 'mode': self.trading_mode,
+                           'signal_type': pos.get('signal_type', 'unknown'), 'quote_currency': symbol.split('/')[1]})
+            save_positions_to_file(self.open_positions)
+            self._place_protection(symbol)
+            stop = ("The stop is on the rest." if pos.get('oco')
+                    else "⚠️ The stop on the rest is NOT on yet, check /positions.")
+        if not sold or sold['qty'] <= 0:
+            return f"Binance did not confirm the sale{problem}. Check /holdings before trying again. {stop}"
+        return (f"Sold {sold['qty']:.6g} {symbol.split('/')[0]} at ${sold['avg_price']:,.4f}, "
+                f"{pos['amount']:.6g} left. {stop}")
+
+    def breakeven_price(self, symbol: str) -> float:
+        """Entry plus both fees: being stopped here costs about nothing."""
+        return self.open_positions[symbol]['entry_price'] * (1 + 2 * float(self.config.get('spot_fee', 0.001)))
+
+    def stop_to_breakeven(self, symbol: str) -> str:
+        with self._lock:
+            pos = self.open_positions.get(symbol)
+            if not pos or not self.order_manager:
+                return f"No managed position in {symbol}."
+            level = self.breakeven_price(symbol)
+            if pos['stop_loss'] >= level:
+                return f"The stop on {symbol} is already at or above your entry (${pos['stop_loss']:,.4f})."
+            if self.order_manager.last_price(symbol) < level * 1.002:
+                return f"{symbol} is not far enough in profit yet. The price must be above ${level * 1.002:,.4f}."
+            return self.set_stop(symbol, level)
 
     def set_paused(self, value: bool):
         """Pause/resume NEW automatic entries. Open positions, stops and exits are unaffected."""
@@ -1210,6 +1406,9 @@ class TradingEngine:
             n = 0
             for st in self.pending_entries.values():
                 st['cancel_requested'] = True
+                n += 1
+            for b in self.waiting_buys.values():
+                b['expires'] = 0.0                       # cancelled on the next pass, which is right below
                 n += 1
             if n:
                 self._save_pending()
@@ -1344,7 +1543,7 @@ class TradingEngine:
             return
         self.order_manager.maybe_sync_clock()      # keeps signed requests inside Binance's time window
         with self._lock:
-            for step in (self._manage_pending_entries, self._manage_pending_exits,
+            for step in (self._manage_pending_entries, self._manage_pending_exits, self._manage_waiting_buys,
                          self._manage_oco_protection, self.sync_manual_positions):
                 try:
                     step()

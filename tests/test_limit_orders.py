@@ -73,7 +73,8 @@ class FakeExchange:
 
     def get_open_orders(self, **kw):
         return [{'symbol': o['symbol'], 'side': o['side'], 'type': o['type'], 'origQty': str(o['qty']),
-                 'price': str(o['price']), 'stopPrice': str(o.get('stop', ''))}
+                 'orderId': o['orderId'], 'orderListId': o.get('list', -1), 'executedQty': o['executedQty'],
+                 'price': f"{o['price']:.8f}", 'stopPrice': f"{o.get('stop', 0):.8f}"}
                 for o in self.orders.values() if o['status'] == 'NEW']
 
     def get_account(self):
@@ -251,7 +252,7 @@ def make_engine(cfg=None):
     eng.symbols = [SYMBOL]
     eng.max_positions = 10
     eng.open_positions, eng.open_futures_positions = {}, {}
-    eng.pending_entries, eng.pending_exits = {}, {}
+    eng.pending_entries, eng.pending_exits, eng.waiting_buys = {}, {}, {}
     eng.order_manager = om
     eng.binance_client = ex
     eng._lock = te.threading.RLock()

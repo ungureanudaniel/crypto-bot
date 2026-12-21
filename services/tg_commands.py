@@ -7,7 +7,8 @@ version answers and the old one is never reached; every other old command keeps 
   Security   only your chat (TELEGRAM_CHAT_ID) can use the bot; anyone else is dropped silently.
              /sellall, /closeall and /stop ask for confirmation with buttons.
   Overview   /status  /positions  /orders  /trades  /gate  /breaker
-  Control    /pause  /resume  /close SYMBOL [now]  /closeall  /sellall
+  Control    /pause  /resume  /close SYMBOL|ID [now]  /cancel ID  /cancelall  /closeall  /sellall
+             /orders and /positions carry a button per order / position, each asking to confirm.
   Help       /help (grouped) and the command menu Telegram shows next to the message box.
 
 Everything that talks to the exchange runs in a worker thread so the bot stays responsive.
@@ -22,7 +23,7 @@ from typing import Dict, List, Optional
 from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update)
 from telegram.constants import ParseMode
 from telegram.ext import (ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes,
-                          TypeHandler)
+                          MessageHandler, TypeHandler, filters)
 
 from config_loader import config as _cfg
 from modules import trend_hold
@@ -226,7 +227,59 @@ def build_positions() -> str:
     return '\n'.join(lines)
 
 
-def build_orders() -> str:
+ROLE_LABEL = {'stop': "🛡️ the bot's stop", 'entry': "🤖 the bot is buying", 'exit': "🤖 the bot is selling",
+              'waiting': "⏳ your buy; the bot adds the stop when it fills",
+              'yours': "👤 not managed by the bot"}
+
+
+def _num(x) -> float:
+    try:
+        return float(x or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def pair_of(flat: str) -> str:
+    """'ETHUSDC' -> 'ETH/USDC'"""
+    for s in list(engine.open_positions) + list(engine.pending_entries) + list(engine.symbols):
+        if s.replace('/', '') == flat:
+            return s
+    for quote in ('USDC', 'USDT', 'FDUSD', 'EUR', 'BTC', 'ETH', 'BNB'):
+        if flat.endswith(quote) and len(flat) > len(quote):
+            return f"{flat[:-len(quote)]}/{quote}"
+    return flat
+
+
+def exchange_orders() -> List[dict]:
+    """Every open order in the account, in one request."""
+    return list(engine.binance_client.get_open_orders()) if engine.binance_client else []
+
+
+def order_role(o: dict) -> tuple:
+    """(role, symbol). Role: 'stop' = protects a managed position, 'entry' / 'exit' = the bot is working
+    this order right now, 'yours' = anything else. Order ids are only unique per symbol on Binance."""
+    symbol, oid = pair_of(o['symbol']), o['orderId']
+    prot = (engine.open_positions.get(symbol) or {}).get('oco') or {}
+    if prot.get('order_id') == oid:
+        return 'stop', symbol
+    if prot.get('order_list_id') is not None and prot['order_list_id'] == o.get('orderListId'):
+        return 'stop', symbol
+    if (engine.pending_entries.get(symbol) or {}).get('order_id') == oid:
+        return 'entry', symbol
+    if ((engine.pending_exits.get(symbol) or {}).get('st') or {}).get('order_id') == oid:
+        return 'exit', symbol
+    if f"{o['symbol']}:{oid}" in engine.waiting_buys:
+        return 'waiting', symbol
+    return 'yours', symbol
+
+
+def describe_order(o: dict) -> str:
+    stop, price = _num(o.get('stopPrice')), _num(o.get('price'))
+    at = f"stop {price_fmt(stop)}" if stop else (f"@ {price_fmt(price)}" if price else 'at market')
+    return f"{o['side']} {_num(o['origQty']):.6g} {pair_of(o['symbol'])} {at}"
+
+
+def build_orders(orders: List[dict] = (), error: str = '') -> str:
     e = engine
     lines = ["🧾 <b>Orders</b>"]
     now = time.time()
@@ -248,16 +301,17 @@ def build_orders() -> str:
             o = p['oco']
             tgt = f", target {price_fmt(o['target'])}" if o.get('target') else ''
             lines.append(f"• {esc(sym)} stop {price_fmt(o.get('stop'))} (limit {price_fmt(o.get('limit'))}){tgt}")
-    if e.binance_client:
-        try:
-            oo = e.binance_client.get_open_orders()
-            lines.append(f"\n<b>Open on the exchange</b>: {len(oo)}")
-            for o in oo[:15]:
-                lines.append(f"• {esc(o['symbol'])} {esc(o['side'])} {esc(o['type'])} {o['origQty']} @ {esc(o.get('price') or o.get('stopPrice'))}")
-            if len(oo) > 15:
-                lines.append(f"… and {len(oo) - 15} more")
-        except Exception as ex:
-            lines.append(f"\n⚠️ Could not read exchange orders: {esc(str(ex)[:80])}")
+    if error:
+        lines.append(f"\n⚠️ Could not read exchange orders: {esc(error[:80])}")
+    elif e.binance_client:
+        lines.append(f"\n<b>Open on the exchange</b>: {len(orders)}")
+        for o in orders:
+            role, _ = order_role(o)
+            done = _num(o.get('executedQty'))
+            part = f", {done / _num(o['origQty']):.0%} filled" if done and _num(o['origQty']) else ''
+            lines.append(f"• {esc(describe_order(o))}{part}\n   ID <code>{o['orderId']}</code> | {ROLE_LABEL[role]}")
+        if orders:
+            lines.append("\nTap a button below, or send <code>/cancel ID</code> (tap an ID to copy it).")
     if len(lines) == 1:
         lines.append("Nothing pending.")
     return '\n'.join(lines)
@@ -344,9 +398,187 @@ def do_close_all(urgent: bool) -> str:
 
 
 # =====================================================================
+# orders and positions by button / by id
+#   ord:list | ord:pick:SYMBOL:ID | ord:ask:SYMBOL | ord:keep              -> change nothing
+#   ord:cancel:SYMBOL:ID:TIME | ord:(sell|fast|half|even|release):SYMBOL:TIME | ord:all:TIME  -> act, valid for 60s
+# =====================================================================
+def _button(label: str, *parts) -> List[InlineKeyboardButton]:
+    return [InlineKeyboardButton(label, callback_data=':'.join(['ord', *map(str, parts)]))]
+
+
+KEEP = _button("↩️ Do nothing", 'keep')
+_USED_BUTTONS: set = set()
+
+
+def orders_view(only: Optional[str] = None) -> tuple:
+    orders, error = [], ''
+    try:
+        orders = [o for o in exchange_orders() if only is None or pair_of(o['symbol']) == only]
+    except Exception as ex:
+        error = str(ex) or type(ex).__name__
+    rows = []
+    for o in orders[:40]:
+        role, _ = order_role(o)
+        if role != 'exit':
+            rows.append(_button(f"{'🛡️' if role == 'stop' else '❌'} {describe_order(o)}", 'pick', o['symbol'], o['orderId']))
+    rows.append(_button("🔄 Refresh", 'list'))
+    return build_orders(orders, error), InlineKeyboardMarkup(rows)
+
+
+def positions_view() -> tuple:
+    rows = [_button(f"💰 Sell {s}", 'ask', s.replace('/', '')) for s, p in sorted(engine.open_positions.items())
+            if p.get('side', 'long') == 'long' and s not in engine.pending_exits]
+    return build_positions(), InlineKeyboardMarkup(rows) if rows else None
+
+
+def position_menu(symbol: str) -> tuple:
+    pos = engine.open_positions.get(symbol)
+    if not pos:
+        return f"📭 No open position in <b>{esc(symbol)}</b>.", None
+    if symbol in engine.pending_exits:
+        return f"🔚 <b>{esc(symbol)}</b> is already being sold.", None
+    flat, now = symbol.replace('/', ''), int(time.time())
+    rows = [_button("💰 Sell all (limit, market after 3 min)", 'sell', flat, now),
+            _button("🚨 Sell all fast (market after 45s)", 'fast', flat, now),
+            _button("✂️ Sell half now (market)", 'half', flat, now)]
+    if engine.order_manager and pos['stop_loss'] < engine.breakeven_price(symbol) \
+            and engine.order_manager.last_price(symbol) >= engine.breakeven_price(symbol) * 1.002:
+        rows.append(_button("🔒 Move the stop to my entry price", 'even', flat, now))
+    rows += [_button("🔓 Keep the coins, remove the stop", 'release', flat, now), KEEP]
+    return (f"<b>{esc(symbol)}</b>: {pos['amount']:.6g} coins, bought at {price_fmt(pos['entry_price'])}\n"
+            f"{protection_label(pos)}\n\nWhat do you want to do?",
+            InlineKeyboardMarkup(rows))
+
+
+def order_menu(flat: str, oid: int) -> tuple:
+    o = next((x for x in exchange_orders() if x['symbol'] == flat and x['orderId'] == oid), None)
+    if o is None:
+        return f"Order <code>{oid}</code> is no longer open (filled or cancelled).", None
+    role, symbol = order_role(o)
+    if role == 'stop':
+        text, markup = position_menu(symbol)
+        return f"🛡️ Order <code>{oid}</code> is the bot's stop for:\n{text}", markup
+    if role == 'exit':
+        return f"🤖 The bot is selling {esc(symbol)} with order <code>{oid}</code>. Let it finish.", None
+    note = ''
+    if role == 'yours' and o['side'] == 'SELL' and _num(o.get('stopPrice')):
+        note = "\n⚠️ This is a stop. Without it these coins may be unprotected."
+    return (f"❌ <b>Cancel this order?</b>\n{esc(describe_order(o))}\nID <code>{oid}</code>{note}",
+            InlineKeyboardMarkup([_button("✅ Yes, cancel it", 'cancel', flat, oid, int(time.time())), KEEP]))
+
+
+def do_cancel(flat: str, oid: int) -> str:
+    """Cancel one order. Checked again under the engine lock: it may have filled or become the bot's stop."""
+    e = engine
+    with e._lock:
+        o = next((x for x in exchange_orders() if x['symbol'] == flat and x['orderId'] == oid), None)
+        if o is None:
+            return f"Order <code>{oid}</code> is no longer open (filled or cancelled). Nothing was done."
+        role, symbol = order_role(o)
+        if role in ('stop', 'exit'):
+            return f"Order <code>{oid}</code> now belongs to the bot, so I left it alone. Use /positions."
+        if role == 'entry':
+            e.pending_entries[symbol]['cancel_requested'] = True
+            e.manage_orders()
+            if symbol in e.pending_entries:
+                return f"⏳ Asked the bot to stop buying {esc(symbol)}. Check /orders in a minute."
+            if symbol in e.open_positions:
+                return f"The {esc(symbol)} buy had already filled (at least partly). Those coins are now managed: /positions"
+            return f"✅ Cancelled {esc(describe_order(o))} (<code>{oid}</code>)."
+        try:
+            call = e.order_manager._signed if e.order_manager else (lambda fn, **kw: fn(**kw))
+            call(e.binance_client.cancel_order, symbol=flat, orderId=oid)
+        except Exception as ex:
+            if getattr(ex, 'code', None) == -2011:
+                return f"Order <code>{oid}</code> had already filled or been cancelled."
+            return f"❌ Binance did not cancel <code>{oid}</code>: {esc(str(ex)[:120])}"
+        if role == 'waiting':
+            e._manage_waiting_buys()                          # puts a stop on any part that had filled
+    done = _num(o.get('executedQty'))
+    return (f"✅ Cancelled {esc(describe_order(o))} (<code>{oid}</code>)."
+            + (f"\n{done:.6g} had already filled and stays in your account." if done else ''))
+
+
+def do_cancel_all() -> str:
+    """Everything except the bot's stops and sells in progress."""
+    todo = [o for o in exchange_orders() if order_role(o)[0] in ('yours', 'waiting', 'entry')]
+    return '\n'.join(do_cancel(o['symbol'], o['orderId']) for o in todo) or "📭 No orders to cancel."
+
+
+def do_close(symbol: str, urgent: bool) -> str:
+    if symbol in engine.pending_entries and symbol not in engine.open_positions:
+        engine.pending_entries[symbol]['cancel_requested'] = True
+        engine.manage_orders()
+        return f"🧹 Cancelled the working entry order for <b>{esc(symbol)}</b>."
+    pos = engine.open_positions.get(symbol)
+    if not pos:
+        return f"📭 No open position in <b>{esc(symbol)}</b>."
+    if symbol in engine.pending_exits:
+        return f"🔚 <b>{esc(symbol)}</b> is already being closed."
+    price = engine.get_current_prices().get(symbol) or pos.get('current_price') or pos['entry_price']
+    ok = engine.close_position(symbol, price, URGENT if urgent else NORMAL)
+    if not ok:
+        return f"❌ Could not start closing <b>{esc(symbol)}</b> - check /orders and the logs."
+    return (f"📤 Closing <b>{esc(symbol)}</b> "
+            f"({'limit at the bid, market after 45s' if urgent else 'limit orders, market fallback after 3 min'}). "
+            f"You will get a message when it is done.")
+
+
+async def on_order_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    _, action, *rest = q.data.split(':')
+    try:
+        if action == 'keep':
+            await q.edit_message_text("OK, nothing was changed.")
+            return
+        if action in ('list', 'pick', 'ask'):                 # read-only: answer in a new message
+            view = {'list': orders_view, 'ask': lambda: position_menu(pair_of(rest[0])),
+                    'pick': lambda: order_menu(rest[0], int(rest[1]))}[action]
+            text, markup = await asyncio.to_thread(view)
+            await reply(update, text, reply_markup=markup)
+            return
+        if time.time() - int(rest[-1]) > CONFIRM_TTL_SECONDS:
+            await q.edit_message_text(f"⌛ That button expired (over {CONFIRM_TTL_SECONDS}s). Nothing was done. Use /orders again.")
+            return
+        if action == 'half':                                  # a double tap must not sell half twice
+            if q.data in _USED_BUTTONS:
+                await reply(update, "That button was already used. See /positions.")
+                return
+            _USED_BUTTONS.add(q.data)
+        act = {'half': lambda: esc(engine.sell_part(pair_of(rest[0]))),
+               'even': lambda: esc(engine.stop_to_breakeven(pair_of(rest[0]))),
+               'cancel': lambda: do_cancel(rest[0], int(rest[1])), 'all': do_cancel_all,
+               'sell': lambda: do_close(pair_of(rest[0]), False), 'fast': lambda: do_close(pair_of(rest[0]), True),
+               'release': lambda: esc(engine.release_position(pair_of(rest[0])))}[action]
+        await q.edit_message_text("⏳ Working...")
+        await q.edit_message_text(split_message(await asyncio.to_thread(act))[0], parse_mode=ParseMode.HTML)
+    except Exception as ex:
+        logger.error(f"❌ Order button {q.data}: {ex}")
+        await reply(update, f"❌ Something went wrong: {esc(str(ex)[:120])}\nCheck /orders before trying again.")
+
+
+async def by_order_id(update: Update, text: str) -> bool:
+    """Handle '/close 123456' and '/cancel 123456'. False when the argument is not an order id."""
+    text = text.lstrip('#')
+    if not text.isdigit():
+        return False
+    try:
+        found = [o['symbol'] for o in await asyncio.to_thread(exchange_orders) if o['orderId'] == int(text)]
+        if not found:
+            await reply(update, f"No open order with ID <code>{text}</code>. Send /orders to see them all.")
+        for flat in found:
+            menu_text, markup = await asyncio.to_thread(order_menu, flat, int(text))
+            await reply(update, menu_text, reply_markup=markup)
+    except Exception as ex:
+        await reply(update, f"❌ Could not read the orders: {esc(str(ex)[:120])}")
+    return True
+
+
+# =====================================================================
 # command handlers
 # =====================================================================
-KEYBOARD = ReplyKeyboardMarkup([["/status", "/positions"], ["/orders", "/gate"], ["/pause", "/resume"]],
+KEYBOARD = ReplyKeyboardMarkup([["/trade", "/positions", "/orders"], ["/status", "/gate"], ["/pause", "/resume"]],
                                resize_keyboard=True)
 
 
@@ -360,11 +592,42 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await reply(update, await asyncio.to_thread(build_positions))
+    text, markup = await asyncio.to_thread(positions_view)
+    await reply(update, text, reply_markup=markup)
 
 
 async def cmd_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await reply(update, await asyncio.to_thread(build_orders))
+    text, markup = await asyncio.to_thread(orders_view)
+    await reply(update, text, reply_markup=markup)
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/cancel -> all orders with buttons; /cancel ID -> that order; /cancel ETH -> that coin's orders."""
+    symbol = None
+    if context.args:
+        if await by_order_id(update, context.args[0]):
+            return
+        symbol = parse_symbol(context.args[0])
+        if symbol is None:
+            await reply(update, f"❓ <code>{esc(context.args[0])}</code> is not an order ID or a coin I know. Send /orders.")
+            return
+    text, markup = await asyncio.to_thread(orders_view, symbol)
+    await reply(update, text, reply_markup=markup)
+
+
+async def cmd_cancelall(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        orders = await asyncio.to_thread(exchange_orders)
+    except Exception as ex:
+        await reply(update, f"❌ Could not read the orders: {esc(str(ex)[:120])}")
+        return
+    todo = [o for o in orders if order_role(o)[0] in ('yours', 'waiting', 'entry')]
+    if not todo:
+        await reply(update, "📭 No orders to cancel. (The bot's stops are not touched by this command.)")
+        return
+    listing = '\n'.join(f"• {esc(describe_order(o))}" for o in todo)
+    await reply(update, f"❌ <b>Cancel these {len(todo)} order(s)?</b>\n{listing}\nThe bot's stops on your positions stay.",
+                reply_markup=InlineKeyboardMarkup([_button("✅ Yes, cancel them", 'all', int(time.time())), KEEP]))
 
 
 async def cmd_trades(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -401,33 +664,19 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
+        _, markup = await asyncio.to_thread(positions_view)
         await reply(update, "Usage: <code>/close SYMBOL</code> (limit orders, market fallback after 3 min)\n"
-                            "or <code>/close SYMBOL now</code> (limit at the bid, market after 45s)")
+                            "or <code>/close SYMBOL now</code> (limit at the bid, market after 45s)\n"
+                            "or <code>/close ID</code> for one order from /orders", reply_markup=markup)
+        return
+    if await by_order_id(update, context.args[0]):
         return
     symbol = parse_symbol(context.args[0])
     urgent = len(context.args) > 1 and context.args[1].lower() in ('now', 'fast', 'urgent')
-
-    def work() -> str:
-        if symbol is None:
-            return f"❓ Unknown symbol <code>{esc(context.args[0])}</code>."
-        if symbol in engine.pending_entries and symbol not in engine.open_positions:
-            engine.pending_entries[symbol]['cancel_requested'] = True
-            engine.manage_orders()
-            return f"🧹 Cancelled the working entry order for <b>{esc(symbol)}</b>."
-        pos = engine.open_positions.get(symbol)
-        if not pos:
-            return f"📭 No open position in <b>{esc(symbol)}</b>."
-        if symbol in engine.pending_exits:
-            return f"🔚 <b>{esc(symbol)}</b> is already being closed."
-        price = engine.get_current_prices().get(symbol) or pos.get('current_price') or pos['entry_price']
-        ok = engine.close_position(symbol, price, URGENT if urgent else NORMAL)
-        if not ok:
-            return f"❌ Could not start closing <b>{esc(symbol)}</b> - check /orders and the logs."
-        return (f"📤 Closing <b>{esc(symbol)}</b> "
-                f"({'limit at the bid, market after 45s' if urgent else 'limit orders, market fallback after 3 min'}). "
-                f"You will get a message when it is done.")
-
-    await reply(update, await asyncio.to_thread(work))
+    if symbol is None:
+        await reply(update, f"❓ Unknown symbol <code>{esc(context.args[0])}</code>.")
+        return
+    await reply(update, await asyncio.to_thread(do_close, symbol, urgent))
 
 
 def _confirm_keyboard(action: str, label: str) -> InlineKeyboardMarkup:
@@ -484,7 +733,11 @@ async def on_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text("That buy request is no longer available. Send /buy again.")
             return
         await q.edit_message_text("⏳ Placing the buy order...")
-        text = await asyncio.to_thread(engine.manual_buy, *spec)
+        try:
+            text = await asyncio.to_thread(engine.place_buy, *spec)
+        except Exception as ex:
+            logger.error(f"❌ Buy {spec[0]}: {ex}")
+            text = f"Something went wrong: {str(ex)[:120]}. Check /orders before trying again."
         await q.edit_message_text(esc(text))
         return
     await q.edit_message_text("⏳ Working...")
@@ -507,45 +760,178 @@ def _parse_stop(arg: str, ref_price: float) -> float:
     return ref_price * (1 - float(a[:-1]) / 100) if a.endswith('%') else float(a)
 
 
+def _money(symbol: str, text: str) -> float:
+    """'100' / '$100' -> dollars; '25%' -> that share of the free cash."""
+    x = text.strip().lstrip('$')
+    return engine.get_cash_balance(symbol.split('/')[1]) * float(x[:-1]) / 100 if x.endswith('%') else float(x)
+
+
+def _price_at(symbol: str, text: str) -> Optional[float]:
+    """'now' -> None; '-0.5' -> 0.5% under the bid; '=1469' -> that price."""
+    if text == 'now':
+        return None
+    if text.startswith('='):
+        return float(text[1:].strip().lstrip('$'))
+    return engine.order_manager.book(symbol)[0] * (1 + float(text) / 100)
+
+
+def buy_preview(symbol: str, usd: float, price: Optional[float], stop: Optional[str] = None,
+                target: Optional[float] = None) -> tuple:
+    """(text, confirm buttons), or (error, None). Nothing is placed until the button is pressed."""
+    if not engine.order_manager:
+        return "Manual buys need live/testnet mode with limit orders enabled.", None
+    stop_price = _parse_stop(stop, price or engine.order_manager.book(symbol)[1]) if stop else None
+    pv = engine.buy_plan(symbol, usd, price, stop_price, target)
+    if 'error' in pv:
+        return f"❌ {esc(pv['error'])}", None
+    stamp = int(time.time())
+    while str(stamp) in _PENDING_BUYS:                        # two previews in one second must not share a button
+        stamp += 1
+    # "now" is re-priced when confirmed, but may not cost over 1% more than shown here
+    _PENDING_BUYS[str(stamp)] = (symbol, pv['usd'], pv['price'] if pv['waiting'] else None, stop_price, target,
+                                 pv['price'] * 1.01)
+    equity = engine._current_equity()
+    share = f", {pv['loss'] / equity * 100:.1f}% of your account" if equity else ''
+    when = (f"⏳ Waits at ${price_fmt(pv['price'])} ({(pv['price'] / pv['now'] - 1) * 100:+.1f}% from now) until it fills "
+            f"or you cancel it" if pv['waiting'] else f"⚡ Buys now, paying at most ${price_fmt(pv['price'])}")
+    target_line = f"\n🎯 Target ${price_fmt(pv['target'])}" if pv['target'] else ''
+    joins = "\n➕ Joins your open position and uses its stop" if pv['joins'] else ''
+    return (f"🛒 <b>Buy ~${pv['usd']:,.0f} of {esc(symbol)}?</b>\n{pv['qty']:.6g} coins\n{when}\n"
+            f"🛑 Stop ${price_fmt(pv['stop'])} ({pv['stop_pct']:+.1f}%){target_line}{joins}\n"
+            f"💸 If the stop is hit: about <b>-${max(0.0, pv['loss']):,.2f}</b>{share}",
+            InlineKeyboardMarkup([[InlineKeyboardButton("✅ Yes, buy", callback_data=f"buy:yes:{stamp}"),
+                                   InlineKeyboardButton("❌ Cancel", callback_data=f"buy:no:{stamp}")]]))
+
+
 async def cmd_buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    a = context.args
-    usage = ("Usage: <code>/buy SYMBOL USD [STOP]</code>\n"
-             "e.g. <code>/buy ETH 200</code> (stop chosen for you) or <code>/buy ETH 200 2400</code> "
-             "or <code>/buy ETH 200 5%</code>\nThe stop goes on automatically when the order fills.")
-    if len(a) < 2:
+    usage = ("Usage: <code>/buy SYMBOL USD [@PRICE] [STOP]</code>\n"
+             "<code>/buy ETH 100</code> - now, stop chosen for you\n"
+             "<code>/buy ETH 100 @1469</code> - wait for that price\n"
+             "<code>/buy ETH 100 @1469 5%</code> - with your own stop (a price or a %)\n"
+             "<code>/buy ETH 25%</code> - a quarter of your free cash\nOr tap your way through /trade")
+    a = ' '.join(context.args or []).replace('@ ', '@').split()
+    price = next((x[1:] for x in a if x.startswith('@')), None)
+    a = [x for x in a if not x.startswith('@')]
+    if not 2 <= len(a) <= 3:
         await reply(update, usage)
         return
-
-    def work():
-        if not engine.order_manager:
-            return ('err', "Manual buys need live/testnet mode with limit orders enabled.")
-        symbol = parse_symbol(a[0])
-        if symbol is None:
-            return ('err', f"❓ Unknown symbol <code>{esc(a[0])}</code>.")
-        usd = float(a[1].lstrip('$'))
-        stop = _parse_stop(a[2], engine.order_manager.book(symbol)[1]) if len(a) > 2 else None
-        pv = engine.manual_buy_preview(symbol, usd, stop)
-        return ('err', esc(pv['error'])) if 'error' in pv else ('ok', (symbol, pv))
-
+    symbol = parse_symbol(a[0])
+    if symbol is None:
+        await reply(update, f"❓ Unknown symbol <code>{esc(a[0])}</code>.")
+        return
     try:
-        kind, res = await asyncio.to_thread(work)
+        text, markup = await asyncio.to_thread(lambda: buy_preview(
+            symbol, _money(symbol, a[1]), None if price is None else _price_at(symbol, '=' + price),
+            a[2] if len(a) > 2 else None))
     except ValueError:
         await reply(update, usage)
         return
-    if kind == 'err':
-        await reply(update, res)
+    await reply(update, text, reply_markup=markup)
+
+
+async def cmd_limitbuy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    a = context.args or []
+    try:
+        amount, price = float(a[1]), float(a[2])
+        stop, target = (a[3] if len(a) > 3 else None), (float(a[4]) if len(a) > 4 else None)
+    except (IndexError, ValueError):
+        await reply(update, "Usage: <code>/limitbuy SYMBOL AMOUNT PRICE [STOP] [TARGET]</code> (AMOUNT in coins)\n"
+                            "In dollars: <code>/buy ETH 100 @1469</code>")
         return
-    symbol, pv = res
-    stamp = str(int(time.time()))
-    _PENDING_BUYS[stamp] = (symbol, pv['usd'], pv['stop'])
-    markup = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Yes, buy", callback_data=f"buy:yes:{stamp}"),
-                                    InlineKeyboardButton("❌ Cancel", callback_data=f"buy:no:{stamp}")]])
-    await reply(update,
-                f"🛒 <b>Buy ~${pv['usd']:,.0f} of {esc(symbol)}?</b>\n"
-                f"≈ {pv['qty']:.6g} coins at ~${price_fmt(pv['price'])}\n"
-                f"🛑 Stop ${price_fmt(pv['stop'])} ({pv['stop_pct']:+.1f}%), trailing up as the price rises\n"
-                f"Limit order near the bid, nudged up (max +0.3% over the signal price); cancelled if not filled in ~3 min.",
-                reply_markup=markup)
+    symbol = parse_symbol(a[0])
+    if symbol is None:
+        await reply(update, f"❓ Unknown symbol <code>{esc(a[0])}</code>.")
+        return
+    try:
+        text, markup = await asyncio.to_thread(buy_preview, symbol, amount * price, price, stop, target)
+    except ValueError:
+        text, markup = "Give the stop as a price or a percentage (<code>5%</code>).", None
+    await reply(update, text, reply_markup=markup)
+
+
+# ---------------------------------------------------------------------
+# /trade: coin -> amount -> price -> confirm. The choices so far travel inside the buttons.
+#   trd:coin | trd:usd:SYMBOL | trd:price:SYMBOL:AMOUNT | trd:ask:SYMBOL:AMOUNT:(now|-0.5|-1|type)
+# ---------------------------------------------------------------------
+TRADE_COINS = ('ETH', 'BTC')
+TRADE_AMOUNTS = ('50', '100', '200', '25%')
+TYPED_PRICE_SECONDS = 300
+_AWAITING_PRICE: Dict[int, tuple] = {}
+
+
+def _choices(*choices) -> List[InlineKeyboardButton]:
+    return [InlineKeyboardButton(label, callback_data=f"trd:{data}") for label, data in choices]
+
+
+def trade_coins() -> tuple:
+    if not engine.order_manager:
+        return "Manual buys need live/testnet mode with limit orders enabled.", None
+    coins = [s for c in TRADE_COINS for s in engine.symbols if s.split('/')[0] == c]
+    if not coins:
+        return "ETH and BTC are not in the coin list. Use <code>/buy SYMBOL USD</code>.", None
+    now = '\n'.join(f"{esc(s)}: ${price_fmt(engine.order_manager.last_price(s))}" for s in coins)
+    cash = engine.get_cash_balance(coins[0].split('/')[1])
+    return (f"🛒 <b>What do you want to buy?</b>\n{now}\nFree cash: ${cash:,.2f}",
+            InlineKeyboardMarkup([_choices(*[(s.split('/')[0], f"usd:{s.replace('/', '')}") for s in coins])]))
+
+
+def trade_screen(step: str, *a) -> tuple:
+    if step == 'coin':
+        return trade_coins()
+    flat, symbol = a[0], pair_of(a[0])
+    if step == 'usd':
+        amounts = [(x if x.endswith('%') else f"${x}", f"price:{flat}:{x}") for x in TRADE_AMOUNTS]
+        return (f"🛒 <b>{esc(symbol)}</b>: how much?\n25% means a quarter of your free cash.",
+                InlineKeyboardMarkup([_choices(*amounts), _choices(("‹ Back", 'coin'))]))
+    amount = a[1]
+    if step == 'price':
+        bid, ask = engine.order_manager.book(symbol)
+        rows = [_choices((f"⚡ Now (~${price_fmt(ask)})", f"ask:{flat}:{amount}:now"))]
+        rows += [_choices((f"{p}% lower (${price_fmt(bid * (1 - p / 100))})", f"ask:{flat}:{amount}:-{p}"))
+                 for p in (0.5, 1)]
+        rows += [_choices(("✏️ My price", f"ask:{flat}:{amount}:type")), _choices(("‹ Back", f"usd:{flat}"))]
+        shown = amount if amount.endswith('%') else '$' + amount
+        return f"🛒 <b>{esc(symbol)}</b>, {esc(shown)}: at what price?", InlineKeyboardMarkup(rows)
+    return buy_preview(symbol, _money(symbol, amount), _price_at(symbol, a[2]))
+
+
+async def cmd_trade(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text, markup = await asyncio.to_thread(trade_coins)
+    await reply(update, text, reply_markup=markup)
+
+
+async def on_trade_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    _, step, *a = q.data.split(':')
+    chat = update.effective_chat.id
+    _AWAITING_PRICE.pop(chat, None)
+    if step == 'ask' and a[2] == 'type':
+        _AWAITING_PRICE[chat] = (a[0], a[1], time.time() + TYPED_PRICE_SECONDS)
+        await q.edit_message_text(f"✏️ Send me the price for {pair_of(a[0])}, for example 1469")
+        return
+    try:
+        text, markup = await asyncio.to_thread(trade_screen, step, *a)
+    except Exception as ex:
+        logger.error(f"❌ Trade menu {q.data}: {ex}")
+        text, markup = f"❌ {esc(str(ex)[:120])}\nNothing was bought. Try /trade again.", None
+    await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+async def on_typed_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A plain message only means something right after 'My price'."""
+    chat = update.effective_chat.id
+    flat, amount, until = _AWAITING_PRICE.pop(chat, (None, None, 0))
+    if time.time() > until:
+        return
+    try:
+        text, markup = await asyncio.to_thread(trade_screen, 'ask', flat, amount, '=' + update.effective_message.text)
+    except ValueError:
+        _AWAITING_PRICE[chat] = (flat, amount, until)
+        text, markup = "That is not a price. Send just a number, for example <code>1469</code>.", None
+    except Exception as ex:
+        text, markup = f"❌ {esc(str(ex)[:120])}\nNothing was bought. Try /trade again.", None
+    await reply(update, text, reply_markup=markup)
 
 
 async def cmd_holdings(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -625,18 +1011,21 @@ async def cmd_setstop(update: Update, context: ContextTypes.DEFAULT_TYPE):
 MENU_COMMANDS = [
     ('status', 'Dashboard: mode, gate, breaker, equity'),
     ('positions', 'Open positions with stops and P&L'),
-    ('orders', 'Working orders and protective stops'),
+    ('orders', 'All orders with IDs and cancel buttons'),
+    ('cancel', 'Cancel an order: /cancel ID'),
+    ('cancelall', 'Cancel all orders except the stops'),
     ('trades', 'Recent closed trades'),
     ('gate', 'BTC trend gate'),
     ('breaker', 'Circuit breaker'),
     ('pause', 'Pause new entries'),
     ('resume', 'Resume new entries'),
-    ('buy', 'Buy by hand with an automatic stop'),
+    ('trade', 'Buy ETH or BTC with a few taps'),
+    ('buy', 'Buy by hand: /buy ETH 100 @1469'),
     ('holdings', 'Coins in the account: managed or not'),
     ('adopt', 'Protect coins you already hold'),
     ('setstop', 'Move a stop: /setstop SYMBOL PRICE'),
     ('release', 'Stop managing a position'),
-    ('close', 'Close one position: /close SYMBOL [now]'),
+    ('close', 'Close a position or order: /close SYMBOL or ID'),
     ('closeall', 'Close everything (orderly)'),
     ('sellall', 'EMERGENCY: sell everything'),
     ('help', 'All commands'),
@@ -647,14 +1036,16 @@ HELP_TEXT = """<b>🤖 Commands</b>
 <b>Overview</b>
 /status - mode, strategy, BTC gate, breaker, equity
 /positions - each position: P&amp;L, stop distance, exchange stop
-/orders - working entries/exits, protective stops, exchange orders
+/orders - every order with its ID and a button to cancel it
 /trades [N] - last closed trades and win rate
 /gate - BTC trend gate details
 /breaker - circuit breaker details
 
 <b>Your manual trades</b> (the bot guards them)
 Buy on the exchange as usual: within ~2 min the bot adopts new coins, works out your entry, puts an exchange-side stop under them and trails it up. Coins already in the account are left alone until you /adopt them.
-/buy SYMBOL USD [STOP] - buy from here; the stop is placed when it fills
+/trade - buy with buttons: coin, amount, price, confirm
+/buy SYMBOL USD [@PRICE] [STOP] - the same in one line (<code>/buy ETH 100 @1469</code>)
+/limitbuy SYMBOL AMOUNT PRICE [STOP] [TARGET] - amount in coins
 /holdings - what is managed and what is not
 /adopt SYMBOL - protect coins you already hold
 /setstop SYMBOL PRICE|% - move the stop (up or down)
@@ -664,7 +1055,9 @@ Buy on the exchange as usual: within ~2 min the bot adopts new coins, works out 
 <b>Control</b>
 /pause - no new automatic entries (positions and stops keep working)
 /resume - allow new entries again
-/close SYMBOL [now] - close one position (<code>/close BTC</code>)
+/close SYMBOL [now] - close one position (<code>/close BTC</code>), or tap Sell in /positions
+/cancel ID - cancel one order (also <code>/close ID</code>); /cancel SYMBOL lists that coin's orders
+/cancelall - cancel all orders except the bot's stops (asks first)
 /closeall - close everything with limit orders
 /sellall - EMERGENCY: pause and sell everything fast
 /resetcircuitbreaker - reset the breaker manually
@@ -672,9 +1065,7 @@ Buy on the exchange as usual: within ~2 min the bot adopts new coins, works out 
 
 <b>Manual trading</b> (older commands, unchanged)
 /scan  /execute SYMBOL  /executeall
-/limitbuy SYMBOL AMOUNT PRICE [STOP] [TARGET]
 /limitsell SYMBOL AMOUNT PRICE
-/cancelorder ID  /cancelsymbol SYMBOL  /cancelall
 /price SYMBOL  /balance  /summary  /syncpositions
 
 Only this chat can use the bot. Dangerous commands ask for confirmation."""
@@ -692,10 +1083,12 @@ HANDLERS = [
     (['start'], cmd_start), (['help'], cmd_help),
     (['status'], cmd_status), (['positions'], cmd_positions),
     (['orders', 'openorders', 'pendingorders'], cmd_orders),          # old names now show the full picture
+    (['cancel', 'cancelorder', 'cancelsymbol'], cmd_cancel), (['cancelall'], cmd_cancelall),
     (['trades'], cmd_trades), (['gate'], cmd_gate), (['breaker'], cmd_breaker),
     (['pause'], cmd_pause), (['resume'], cmd_resume),
     (['close'], cmd_close), (['closeall'], cmd_closeall),
-    (['buy'], cmd_buy), (['holdings'], cmd_holdings), (['adopt'], cmd_adopt), (['ignore'], cmd_ignore),
+    (['trade'], cmd_trade), (['buy'], cmd_buy), (['limitbuy'], cmd_limitbuy),
+    (['holdings'], cmd_holdings), (['adopt'], cmd_adopt), (['ignore'], cmd_ignore),
     (['release'], cmd_release), (['setstop'], cmd_setstop),
     (['sellall'], cmd_sellall), (['stop'], cmd_stop),
 ]
@@ -707,3 +1100,6 @@ def register_commands(application):
     for names, fn in HANDLERS:
         application.add_handler(CommandHandler(names, fn))
     application.add_handler(CallbackQueryHandler(on_confirm, pattern=r'^(sellall|closeall|stop|buy):(yes|no):\d+$'))
+    application.add_handler(CallbackQueryHandler(on_order_button, pattern=r'^ord:'))
+    application.add_handler(CallbackQueryHandler(on_trade_button, pattern=r'^trd:'))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_typed_price))
