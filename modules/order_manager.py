@@ -346,9 +346,34 @@ class SpotOrderManager:
         q = self.sellable_qty(symbol, qty)
         if q <= 0:
             return None
-        resp = self.client.order_market_sell(symbol=self.sym(symbol), quantity=_fmt(_d(q)))
+        resp = self._signed(self.client.order_market_sell, symbol=self.sym(symbol), quantity=_fmt(_d(q)))
         eq = float(resp['executedQty'])
         return {'avg_price': float(resp['cummulativeQuoteQty']) / eq if eq else 0.0, 'qty': eq}
+
+    def market_buy(self, symbol: str, qty: float) -> Optional[dict]:
+        """Immediate market buy of `qty` (floored to the lot step). Returns
+        {'status': 'filled', 'qty' (held, after a fee taken in the coin), 'gross_qty', 'avg_price'} or None."""
+        info = self.info(symbol)
+        q = self._floor_qty(symbol, qty)
+        if q < info['min_qty']:
+            return None
+        resp = self._signed(self.client.order_market_buy, symbol=self.sym(symbol), quantity=_fmt(q))
+        gross = float(resp.get('executedQty') or 0)
+        if gross <= 0:
+            return None
+        commission = 0.0
+        if resp.get('fills') is not None:
+            commission = sum(float(f['commission']) for f in resp['fills'] if f.get('commissionAsset') == info['base'])
+        else:
+            try:
+                commission = sum(float(t['commission']) for t in
+                                 self.client.get_my_trades(symbol=self.sym(symbol), orderId=resp['orderId'])
+                                 if t.get('commissionAsset') == info['base'])
+            except Exception as e:
+                logger.warning(f"Could not read commissions for {symbol}: {e}")
+        logger.info(f"🛒 {symbol} MARKET BUY {gross} (fee {commission} {info['base']})")
+        return {'status': 'filled', 'qty': gross - commission, 'gross_qty': gross,
+                'avg_price': float(resp['cummulativeQuoteQty']) / gross}
 
     # ------------------------------------------------------------------
     # OCO protection (exchange-side take-profit + stop-limit)
@@ -480,12 +505,18 @@ class SpotOrderManager:
             return self.place_oco(symbol, qty, stop, target, last_price)
         return self.place_stop(symbol, qty, stop, last_price)
 
+    # A 'virtual' protection lives only in the bot (virtual_orders mode): nothing to cancel on the
+    # exchange, and it never fills by itself - the engine sells at market when price reaches it.
     def cancel_protection(self, symbol: str, prot: dict) -> str:
+        if prot.get('kind') == 'virtual':
+            return 'cancelled'
         if prot.get('kind') == 'stop':
             return self.cancel_stop(symbol, prot['order_id'])
         return self.cancel_oco(symbol, prot['order_list_id'])
 
     def protection_status(self, symbol: str, prot: dict) -> dict:
+        if prot.get('kind') == 'virtual':
+            return {'status': 'EXECUTING', 'filled': None, 'avg_price': 0.0, 'qty': 0.0}
         if prot.get('kind') == 'stop':
             return self.stop_status(symbol, prot['order_id'])
         return self.oco_status(symbol, prot['order_list_id'])

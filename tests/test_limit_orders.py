@@ -141,6 +141,16 @@ class FakeExchange:
         return {'orderId': o['orderId'], 'executedQty': o['executedQty'],
                 'cummulativeQuoteQty': o['cummulativeQuoteQty']}
 
+    def order_market_buy(self, symbol, quantity):
+        q = float(quantity)
+        o = self._new(symbol=symbol, side='BUY', type='MARKET', qty=q, price=self.ask)
+        self._fill(o, self.ask)
+        self.bal['USDC'] -= q * self.ask
+        return {'orderId': o['orderId'], 'executedQty': o['executedQty'],
+                'cummulativeQuoteQty': o['cummulativeQuoteQty'],
+                'fills': [{'price': str(self.ask), 'qty': str(q), 'commission': str(q * COMMISSION),
+                           'commissionAsset': 'ETH'}]}
+
     def cancel_order(self, symbol, orderId):
         o = self.orders[orderId]
         if o['status'] != 'NEW':

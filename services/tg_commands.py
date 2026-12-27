@@ -109,12 +109,31 @@ def parse_symbol(text: str) -> Optional[str]:
     return None
 
 
+def virtual() -> bool:
+    """Stops, targets, buys and sells are kept by the bot (nothing waits on Binance)."""
+    return bool(getattr(engine, 'virtual', False))
+
+
+def exit_style(urgent: bool) -> str:
+    if virtual():
+        return 'market sell now'
+    return 'limit at the bid, market after 45s' if urgent else 'limit orders, market fallback after 3 min'
+
+
 def protection_label(pos: dict) -> str:
     p = pos.get('oco')
     if not p:
-        return "⚠️ no exchange stop"
+        return "⚠️ no stop"
+    if p.get('kind') == 'virtual':
+        tgt = f", target {price_fmt(p['target'])}" if p.get('target') else ''
+        return f"🧠 bot stop @ {price_fmt(p.get('stop'))}{tgt} (not on Binance)"
     kind = 'stop' if p.get('kind') == 'stop' else 'stop + target'
     return f"🛡️ exchange {kind} @ {price_fmt(p.get('stop'))}"
+
+
+def virtual_buys() -> List[tuple]:
+    """[(key, buy)] for buys the bot is waiting to make at a price."""
+    return [(k, b) for k, b in list(engine.waiting_buys.items()) if b.get('virtual')]
 
 
 # =====================================================================
@@ -191,7 +210,10 @@ def build_status() -> str:
         bare = [s for s, p in e.open_positions.items()
                 if p.get('side') == 'long' and not p.get('oco') and s not in e.pending_exits]
         if bare:
-            lines.append(f"⚠️ No exchange stop on: {esc(', '.join(bare))}")
+            lines.append(f"⚠️ No stop on: {esc(', '.join(bare))}")
+        if virtual():
+            lines.append("🧠 Orders are kept by the bot: nothing waits on Binance, it sells and buys at market "
+                         "when the price gets there. Positions are unprotected while the bot is down.")
     return '\n'.join(lines)
 
 
@@ -296,11 +318,18 @@ def build_orders(orders: List[dict] = (), error: str = '') -> str:
                          f"{age(now - st.get('created_at', now))}")
     prot = [(s, p) for s, p in e.open_positions.items() if p.get('oco')]
     if prot:
-        lines.append("\n<b>Protective orders</b> (exchange-side)")
+        lines.append("\n<b>Stops</b>")
         for sym, p in prot:
             o = p['oco']
             tgt = f", target {price_fmt(o['target'])}" if o.get('target') else ''
-            lines.append(f"• {esc(sym)} stop {price_fmt(o.get('stop'))} (limit {price_fmt(o.get('limit'))}){tgt}")
+            where = ' - kept by the bot' if o.get('kind') == 'virtual' else f" (limit {price_fmt(o.get('limit'))}) - on Binance"
+            lines.append(f"• {esc(sym)} stop {price_fmt(o.get('stop'))}{tgt}{where}")
+    vb = virtual_buys()
+    if vb:
+        lines.append("\n<b>Buys waiting for a price</b> (kept by the bot, market buy when the ask gets there)")
+        for _, b in vb:
+            lines.append(f"• {esc(b['symbol'])} {b['qty']:.6g} @ {price_fmt(b['price'])}, stop {price_fmt(b['stop'])} "
+                         f"({age(now - b.get('created_at', now))})")
     if error:
         lines.append(f"\n⚠️ Could not read exchange orders: {esc(error[:80])}")
     elif e.binance_client:
@@ -389,7 +418,7 @@ def do_close_all(urgent: bool) -> str:
         out.append(f"🧹 Cancelled {cancelled} working entry order(s).")
     if started:
         out.append(f"📤 Exiting: {esc(', '.join(started))} "
-                   f"({'limit at the bid, market after 45s' if urgent else 'limit orders, market fallback after 3 min'})")
+                   f"({exit_style(urgent)})")
     if failed:
         out.append(f"❌ Could not start: {esc(', '.join(failed))}")
     if not started and not failed:
@@ -421,6 +450,11 @@ def orders_view(only: Optional[str] = None) -> tuple:
         role, _ = order_role(o)
         if role != 'exit':
             rows.append(_button(f"{'🛡️' if role == 'stop' else '❌'} {describe_order(o)}", 'pick', o['symbol'], o['orderId']))
+    stamp = int(time.time())
+    for key, b in virtual_buys():
+        if only is None or b['symbol'] == only:
+            flat, vid = key.split(':', 1)
+            rows.append(_button(f"❌ BUY {b['qty']:.6g} {b['symbol']} @ {price_fmt(b['price'])}", 'vcancel', flat, vid, stamp))
     rows.append(_button("🔄 Refresh", 'list'))
     return build_orders(orders, error), InlineKeyboardMarkup(rows)
 
@@ -438,9 +472,12 @@ def position_menu(symbol: str) -> tuple:
     if symbol in engine.pending_exits:
         return f"🔚 <b>{esc(symbol)}</b> is already being sold.", None
     flat, now = symbol.replace('/', ''), int(time.time())
-    rows = [_button("💰 Sell all (limit, market after 3 min)", 'sell', flat, now),
-            _button("🚨 Sell all fast (market after 45s)", 'fast', flat, now),
-            _button("✂️ Sell half now (market)", 'half', flat, now)]
+    if virtual():
+        rows = [_button("💰 Sell all now (market)", 'fast', flat, now)]
+    else:
+        rows = [_button("💰 Sell all (limit, market after 3 min)", 'sell', flat, now),
+                _button("🚨 Sell all fast (market after 45s)", 'fast', flat, now)]
+    rows.append(_button("✂️ Sell half now (market)", 'half', flat, now))
     if engine.order_manager and pos['stop_loss'] < engine.breakeven_price(symbol) \
             and engine.order_manager.last_price(symbol) >= engine.breakeven_price(symbol) * 1.002:
         rows.append(_button("🔒 Move the stop to my entry price", 'even', flat, now))
@@ -502,7 +539,9 @@ def do_cancel(flat: str, oid: int) -> str:
 def do_cancel_all() -> str:
     """Everything except the bot's stops and sells in progress."""
     todo = [o for o in exchange_orders() if order_role(o)[0] in ('yours', 'waiting', 'entry')]
-    return '\n'.join(do_cancel(o['symbol'], o['orderId']) for o in todo) or "📭 No orders to cancel."
+    out = [do_cancel(o['symbol'], o['orderId']) for o in todo]
+    out += [esc(engine.cancel_virtual_buy(k)) for k, _ in virtual_buys()]
+    return '\n'.join(out) or "📭 No orders to cancel."
 
 
 def do_close(symbol: str, urgent: bool) -> str:
@@ -520,7 +559,7 @@ def do_close(symbol: str, urgent: bool) -> str:
     if not ok:
         return f"❌ Could not start closing <b>{esc(symbol)}</b> - check /orders and the logs."
     return (f"📤 Closing <b>{esc(symbol)}</b> "
-            f"({'limit at the bid, market after 45s' if urgent else 'limit orders, market fallback after 3 min'}). "
+            f"({exit_style(urgent)}). "
             f"You will get a message when it is done.")
 
 
@@ -549,6 +588,7 @@ async def on_order_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         act = {'half': lambda: esc(engine.sell_part(pair_of(rest[0]))),
                'even': lambda: esc(engine.stop_to_breakeven(pair_of(rest[0]))),
                'cancel': lambda: do_cancel(rest[0], int(rest[1])), 'all': do_cancel_all,
+               'vcancel': lambda: esc(engine.cancel_virtual_buy(f"{rest[0]}:{rest[1]}")),
                'sell': lambda: do_close(pair_of(rest[0]), False), 'fast': lambda: do_close(pair_of(rest[0]), True),
                'release': lambda: esc(engine.release_position(pair_of(rest[0])))}[action]
         await q.edit_message_text("⏳ Working...")
@@ -621,11 +661,12 @@ async def cmd_cancelall(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as ex:
         await reply(update, f"❌ Could not read the orders: {esc(str(ex)[:120])}")
         return
-    todo = [o for o in orders if order_role(o)[0] in ('yours', 'waiting', 'entry')]
+    todo = [esc(describe_order(o)) for o in orders if order_role(o)[0] in ('yours', 'waiting', 'entry')]
+    todo += [f"BUY {b['qty']:.6g} {esc(b['symbol'])} @ {price_fmt(b['price'])} (kept by the bot)" for _, b in virtual_buys()]
     if not todo:
         await reply(update, "📭 No orders to cancel. (The bot's stops are not touched by this command.)")
         return
-    listing = '\n'.join(f"• {esc(describe_order(o))}" for o in todo)
+    listing = '\n'.join(f"• {t}" for t in todo)
     await reply(update, f"❌ <b>Cancel these {len(todo)} order(s)?</b>\n{listing}\nThe bot's stops on your positions stay.",
                 reply_markup=InlineKeyboardMarkup([_button("✅ Yes, cancel them", 'all', int(time.time())), KEEP]))
 
@@ -665,8 +706,8 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         _, markup = await asyncio.to_thread(positions_view)
-        await reply(update, "Usage: <code>/close SYMBOL</code> (limit orders, market fallback after 3 min)\n"
-                            "or <code>/close SYMBOL now</code> (limit at the bid, market after 45s)\n"
+        await reply(update, f"Usage: <code>/close SYMBOL</code> ({exit_style(False)})\n"
+                            f"or <code>/close SYMBOL now</code> ({exit_style(True)})\n"
                             "or <code>/close ID</code> for one order from /orders", reply_markup=markup)
         return
     if await by_order_id(update, context.args[0]):
@@ -688,20 +729,22 @@ def _confirm_keyboard(action: str, label: str) -> InlineKeyboardMarkup:
 async def cmd_sellall(update: Update, context: ContextTypes.DEFAULT_TYPE):
     n = len(engine.open_positions)
     await reply(update, f"🚨 <b>Sell ALL {n} position(s) now?</b>\nThis pauses trading, cancels working entry orders and "
-                        f"exits everything (limit at the bid, market after 45s).",
+                        f"exits everything ({exit_style(True)}).",
                 reply_markup=_confirm_keyboard('sellall', '🚨 Yes, sell everything'))
 
 
 async def cmd_closeall(update: Update, context: ContextTypes.DEFAULT_TYPE):
     n = len(engine.open_positions)
     await reply(update, f"Close <b>all {n}</b> position(s) in an orderly way?\nPauses trading, cancels working entry orders, "
-                        f"sells with limit orders (market fallback after 3 min).",
+                        f"sells ({exit_style(False)}).",
                 reply_markup=_confirm_keyboard('closeall', '✅ Yes, close all'))
 
 
 async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await reply(update, "🛑 <b>Stop the bot process?</b>\nExchange-side stop orders stay on the exchange, but nothing will "
-                        "manage the positions (no ratcheting, no market fallback) until it is started again on the server. "
+    kept = ("⚠️ Your stops are kept by the bot, so while it is stopped <b>nothing protects your positions</b>. "
+            if virtual() else "Exchange-side stop orders stay on the exchange, but nothing will manage the positions "
+                              "(no ratcheting, no market fallback). ")
+    await reply(update, "🛑 <b>Stop the bot process?</b>\n" + kept + "That lasts until it is started again on the server. "
                         "If you only want to stop new trades, use /pause instead.",
                 reply_markup=_confirm_keyboard('stop', '🛑 Yes, stop the bot'))
 
@@ -722,7 +765,8 @@ async def on_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(f"⌛ That confirmation expired (over {CONFIRM_TTL_SECONDS}s). Send the command again.")
         return
     if action == 'stop':
-        await q.edit_message_text("🛑 Stopping the bot process now. (Exchange-side stops stay in place.)")
+        await q.edit_message_text("🛑 Stopping the bot process now. " + ("Your positions have NO stop until it is back."
+                                  if virtual() else "(Exchange-side stops stay in place.)"))
         import services.telegram_bot as tb
         if tb.stop_event:
             tb.stop_event.set()              # the main loop exits, then stops the scheduler and shuts down cleanly
@@ -792,8 +836,14 @@ def buy_preview(symbol: str, usd: float, price: Optional[float], stop: Optional[
                                  pv['price'] * 1.01)
     equity = engine._current_equity()
     share = f", {pv['loss'] / equity * 100:.1f}% of your account" if equity else ''
-    when = (f"⏳ Waits at ${price_fmt(pv['price'])} ({(pv['price'] / pv['now'] - 1) * 100:+.1f}% from now) until it fills "
-            f"or you cancel it" if pv['waiting'] else f"⚡ Buys now, paying at most ${price_fmt(pv['price'])}")
+    if pv['waiting'] and virtual():
+        when = (f"⏳ The bot buys at market when the price reaches ${price_fmt(pv['price'])} "
+                f"({(pv['price'] / pv['now'] - 1) * 100:+.1f}% from now). Nothing is placed on Binance until then")
+    elif pv['waiting']:
+        when = (f"⏳ Waits at ${price_fmt(pv['price'])} ({(pv['price'] / pv['now'] - 1) * 100:+.1f}% from now) until it fills "
+                f"or you cancel it")
+    else:
+        when = f"⚡ Buys now, paying at most ${price_fmt(pv['price'])}"
     target_line = f"\n🎯 Target ${price_fmt(pv['target'])}" if pv['target'] else ''
     joins = "\n➕ Joins your open position and uses its stop" if pv['joins'] else ''
     return (f"🛒 <b>Buy ~${pv['usd']:,.0f} of {esc(symbol)}?</b>\n{pv['qty']:.6g} coins\n{when}\n"
@@ -988,7 +1038,7 @@ async def cmd_setstop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     a = context.args
     if len(a) < 2:
         await reply(update, "Usage: <code>/setstop SYMBOL PRICE</code> or <code>/setstop SYMBOL 5%</code> "
-                            "(moves the stop up or down and replaces the exchange order)")
+                            "(moves the stop up or down)")
         return
     symbol = parse_symbol(a[0])
 
@@ -1035,14 +1085,14 @@ HELP_TEXT = """<b>🤖 Commands</b>
 
 <b>Overview</b>
 /status - mode, strategy, BTC gate, breaker, equity
-/positions - each position: P&amp;L, stop distance, exchange stop
+/positions - each position: P&amp;L, stop distance, where the stop is kept
 /orders - every order with its ID and a button to cancel it
 /trades [N] - last closed trades and win rate
 /gate - BTC trend gate details
 /breaker - circuit breaker details
 
 <b>Your manual trades</b> (the bot guards them)
-Buy on the exchange as usual: within ~2 min the bot adopts new coins, works out your entry, puts an exchange-side stop under them and trails it up once you are in profit. Coins already in the account are left alone until you /adopt them.
+Buy on the exchange as usual: within ~2 min the bot adopts new coins, works out your entry, puts a stop under them and trails it up once you are in profit. Coins already in the account are left alone until you /adopt them.
 /trade - buy with buttons: coin, amount, price, confirm
 /buy SYMBOL USD [@PRICE] [STOP] - the same in one line (<code>/buy ETH 100 @1469</code>)
 /limitbuy SYMBOL AMOUNT PRICE [STOP] [TARGET] - amount in coins
@@ -1058,7 +1108,7 @@ Buy on the exchange as usual: within ~2 min the bot adopts new coins, works out 
 /close SYMBOL [now] - close one position (<code>/close BTC</code>), or tap Sell in /positions
 /cancel ID - cancel one order (also <code>/close ID</code>); /cancel SYMBOL lists that coin's orders
 /cancelall - cancel all orders except the bot's stops (asks first)
-/closeall - close everything with limit orders
+/closeall - close everything (orderly)
 /sellall - EMERGENCY: pause and sell everything fast
 /resetcircuitbreaker - reset the breaker manually
 /stop - stop the bot process (asks first)

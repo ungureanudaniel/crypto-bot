@@ -83,6 +83,17 @@ def check_stop_losses_and_take_profits():
     except Exception as e:
         logger.error(f"Error in futures stop loss check: {e}")
 
+def watch_virtual_orders():
+    """
+    JOB 1b: virtual_orders mode - check the bot-kept stops, targets and waiting buys every few seconds.
+    """
+    if not trading_engine:
+        return
+    try:
+        trading_engine.watch_virtual_orders()
+    except Exception as e:
+        logger.error(f"Error watching virtual orders: {e}")
+
 def scan_for_trading_signals():
     """
     JOB 2: Scan for signals - runs every 5 minutes
@@ -296,6 +307,8 @@ def _scheduler_loop():
     last_hour = -1
     last_6hour = -1
     last_day = -1
+    last_watch = 0.0
+    watch_every = max(2.0, float(CONFIG.get('virtual_check_seconds', 10)))
     
     while not _stop_event.is_set():
         try:
@@ -308,6 +321,11 @@ def _scheduler_loop():
                 check_stop_losses_and_take_profits()
                 check_pending_orders()
                 last_minute = current_minute
+                last_watch = time.time()
+
+            if time.time() - last_watch >= watch_every:
+                last_watch = time.time()          # start to start: a slow check does not stretch the gap
+                watch_virtual_orders()
             
             if current_minute % 5 == 0 and current_minute != last_5min:
                 scan_for_trading_signals()

@@ -149,7 +149,7 @@ def test_positions_show_pnl_stop_distance_and_protection():
         assert 'trend_hold_breakout' in t and 'Open P&amp;L' in t
         pos['oco'] = None                                              # lose the exchange stop
         run(tg.cmd_positions(u, ctx()))
-        assert 'no exchange stop' in u.message.sent[-1][0]
+        assert '⚠️ no stop' in u.message.sent[-1][0]
 
 
 def test_empty_positions_message():
@@ -167,7 +167,7 @@ def test_orders_lists_protective_stops_and_working_entries():
         u = update()
         run(tg.cmd_orders(u, ctx()))
         t = text_of(u)
-        assert 'Protective orders' in t and 'ETH/USDC' in t and 'stop' in t and 'Open on the exchange' in t
+        assert 'Stops' in t and 'on Binance' in t and 'ETH/USDC' in t and 'stop' in t and 'Open on the exchange' in t
 
 
 def test_trades_summarises_closed_trades_only():
