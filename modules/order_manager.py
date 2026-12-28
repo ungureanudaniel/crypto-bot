@@ -66,6 +66,34 @@ class SpotOrderManager:
         self.stop_exit_timeout_seconds = float(g('stop_exit_timeout_seconds', 45))
         # OCO
         self.stop_limit_buffer_pct = float(g('stop_limit_buffer_pct', 0.003))
+        # LIMIT-ONLY style (the engine's virtual mode): orders start at the middle of the spread and step
+        # toward the touch; an exit that has not filled keeps following the bid - never a market order.
+        self._cfg = cfg
+        self._limit_only = False
+        self.entry_timeout_seconds = float(g('entry_timeout_seconds', 300))   # limit-only: follow the ask this long
+        self.urgent_fractions = [0.0]
+        self.urgent_step_seconds = self.exit_step_seconds
+
+    @property
+    def limit_only(self) -> bool:
+        return self._limit_only
+
+    @limit_only.setter
+    def limit_only(self, on: bool):
+        on = bool(on)
+        if on == self._limit_only:
+            return
+        self._limit_only, g = on, self._cfg.get
+        if on:
+            self.entry_fractions = list(g('entry_reprice_fractions', [0.5, 0.75, 1.0]))
+            self.exit_fractions = list(g('exit_reprice_fractions', [0.5, 0.25, 0.0]))
+            self.urgent_fractions = list(g('stop_reprice_fractions', [0.5, 0.0]))
+            self.urgent_step_seconds = float(g('stop_step_seconds', 10))
+        else:
+            self.entry_fractions = list(g('entry_reprice_fractions', [0.0, 0.5, 1.0]))
+            self.exit_fractions = list(g('exit_reprice_fractions', [1.0, 0.5, 0.0]))
+            self.urgent_fractions = [0.0]
+            self.urgent_step_seconds = self.exit_step_seconds
 
     # ------------------------------------------------------------------
     # Market info / rounding
@@ -245,6 +273,14 @@ class SpotOrderManager:
         if not st.get('cancel_requested') and self._now() - st['placed_at'] < self.entry_step_seconds:
             return {'status': 'open'}
 
+        # limit-only: on the last step the buy follows the ask (never above the cap) until the timeout
+        last = st['step'] >= len(self.entry_fractions) - 1
+        following = (self.limit_only and last and not st.get('cancel_requested')
+                     and self._now() - st['created_at'] < self.entry_timeout_seconds)
+        if following and float(self._entry_price(st)) == st['price']:
+            st['placed_at'] = self._now()                      # still the right price: keep its place in the queue
+            return {'status': 'open'}
+
         # time to reprice or give up: cancel, then re-read what actually filled
         self._cancel_order(symbol, st['order_id'])
         od = self.client.get_order(symbol=sym, orderId=st['order_id'])
@@ -253,11 +289,12 @@ class SpotOrderManager:
         if od['status'] == 'FILLED':
             return self._entry_result(st)
 
-        if st.get('cancel_requested') or st['step'] >= len(self.entry_fractions) - 1:
+        if not following and (st.get('cancel_requested') or last):
             logger.info(f"⌛ {symbol} entry not filled after {st['step'] + 1} steps - cancelled")
             return self._entry_result(st)
 
-        st['step'] += 1
+        if not following:
+            st['step'] += 1
         try:
             placed = self._place_entry_order(st)
         except Exception as e:
@@ -279,7 +316,15 @@ class SpotOrderManager:
         return st
 
     def _exit_fractions(self, st: dict):
-        return [0.0] if st['urgent'] else self.exit_fractions
+        return self.urgent_fractions if st['urgent'] else self.exit_fractions
+
+    def _exit_step_seconds(self, st: dict) -> float:
+        return self.urgent_step_seconds if st['urgent'] else self.exit_step_seconds
+
+    def _exit_price(self, st: dict, step: int) -> Decimal:
+        bid, ask = self.book(st['symbol'])
+        fr = self._exit_fractions(st)
+        return self._round_price(st['symbol'], bid + fr[min(step, len(fr) - 1)] * (ask - bid), up=True)
 
     def _exit_reprice(self, st: dict, step: int):
         symbol = st['symbol']
@@ -287,13 +332,11 @@ class SpotOrderManager:
         qty = self.sellable_qty(symbol, float(remaining))
         if qty <= 0:
             return
-        bid, ask = self.book(symbol)
-        fr = self._exit_fractions(st)
-        raw = bid + fr[min(step, len(fr) - 1)] * (ask - bid)
-        price = self._round_price(symbol, raw, up=True)            # sells round UP
+        price = self._exit_price(st, step)                         # sells round UP
         resp = self.client.order_limit_sell(symbol=self.sym(symbol),
                                             quantity=_fmt(_d(qty)), price=_fmt(price))
         st['order_id'] = resp['orderId']
+        st['price'] = float(price)
         st['step'] = step
         st['placed_at'] = self._now()
         logger.info(f"📤 {symbol} exit limit SELL {qty} @ {price} (step {step}, urgent={st['urgent']})")
@@ -325,7 +368,7 @@ class SpotOrderManager:
         elapsed = self._now() - st['created_at']
         fallback = self.stop_exit_timeout_seconds if st['urgent'] else self.exit_market_fallback_seconds
 
-        if elapsed >= fallback:
+        if elapsed >= fallback and not self.limit_only:
             self._exit_cancel_and_absorb(st)
             qty = self.sellable_qty(symbol, float(_d(st['qty']) - _d(st['sold_qty'])))
             if qty > 0:
@@ -335,9 +378,16 @@ class SpotOrderManager:
             return self._exit_done(st)
 
         fr = self._exit_fractions(st)
-        step = min(int(elapsed // self.exit_step_seconds), len(fr) - 1)
-        if st['order_id'] is None or step != st['step']:
+        every = self._exit_step_seconds(st)
+        step = min(int(elapsed // every), len(fr) - 1)
+        # limit-only: on the last step the order follows the bid (when the price moved) until it is sold
+        chase = (self.limit_only and st['order_id'] is not None and step == st['step'] == len(fr) - 1
+                 and self._now() - st['placed_at'] >= every and float(self._exit_price(st, step)) != st.get('price'))
+        if st['order_id'] is None or step != st['step'] or chase:
             self._exit_cancel_and_absorb(st)
+            remaining = self._floor_qty(symbol, _d(st['qty']) - _d(st['sold_qty']))
+            if remaining < self.info(symbol)['min_qty']:
+                return self._exit_done(st)
             self._exit_reprice(st, step)
         return {'status': 'open'}
 

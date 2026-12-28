@@ -1273,8 +1273,8 @@ class TradingEngine:
                 f"Anything not filled in 3 minutes is cancelled.")
 
     def _place_virtual_buy(self, symbol: str, plan: Dict, target: Optional[float]) -> str:
-        """Virtual mode: 'now' = MARKET buy; with a price = remembered here, bought at MARKET when the ask
-        gets there. Nothing waits on the exchange. Called with the lock held."""
+        """Virtual mode: 'now' = limit buy at the spread; with a price = remembered here, bought with a limit
+        order at the spread when the ask gets there. Called with the lock held."""
         b = {'symbol': symbol, 'order_id': None, 'virtual': True, 'qty': plan['qty'], 'price': plan['price'],
              'stop': plan['own_stop'], 'target': target or 0.0, 'atr': plan['atr'], 'expires': None,
              'created_at': _time.time(), 'seen': 0.0, 'quote': 0.0, 'net': 0.0,
@@ -1285,14 +1285,16 @@ class TradingEngine:
         key = f"{symbol.replace('/', '')}:v{int(_time.time() * 1000)}"
         while key in self.waiting_buys:
             key += '0'
+        b['key'] = key
         self.waiting_buys[key] = b
         self._save_pending()
         logger.info(f"🧠 Waiting buy {symbol}: {plan['qty']} when the ask is <= {plan['price']} (kept by the bot)")
-        return (f"I will buy {plan['qty']:.6g} {base} when the price reaches ${plan['price']:,.4f}. "
-                f"Nothing is placed on Binance until then. Cancel it from /orders.")
+        return (f"I will buy {plan['qty']:.6g} {base} when the price reaches ${plan['price']:,.4f}, with a limit "
+                f"order at the spread. Nothing is placed on Binance until then. Cancel it from /orders.")
 
     def _fill_virtual_buy(self, symbol: str, b: Dict, max_price: Optional[float] = None) -> str:
-        """MARKET buy for a manual buy and put the coins under management. Returns text for the user."""
+        """Buy with LIMIT orders at the spread (mid, then toward the ask, never above the price cap);
+        the coins go under management when they fill. Returns text for the user."""
         om, base = self.order_manager, symbol.split('/')[0]
         ask = om.book(symbol)[1]
         if max_price and ask > max_price:
@@ -1303,21 +1305,34 @@ class TradingEngine:
             qty = om.round_qty_down(symbol, cash * 0.998 / ask)
         if qty * ask < max(om.min_notional(symbol), 5.0):
             return f"Not enough free cash to buy {base} (${cash:,.2f}). Nothing was bought."
+        if symbol in self.pending_entries:
+            return f"A buy of {base} is already working. Wait for it, or cancel it from /orders."
+        self.virtual                                       # limit-only style
+        cap_ref = b['price'] if b.get('key') else ask      # never pay more than ~0.3% above this
         try:
-            res = om.market_buy(symbol, qty)
+            st = om.start_entry(symbol, qty, cap_ref)
         except Exception as e:
             logger.error(f"❌ Manual buy {symbol}: {e}")
-            return f"Binance did not confirm the buy ({str(e)[:100]}). Check /holdings before trying again."
-        if not res or res['qty'] <= 0:
-            return "Binance filled nothing. Check /holdings before trying again."
-        logger.info(f"🛒 Manual buy {symbol}: {res['gross_qty']} @ {res['avg_price']} (market)")
-        if not self._register_manual_fill(symbol, res['qty'], res['avg_price'], b):
-            return f"Bought {res['qty']:.6g} {base}, but could not add it to the position yet. Check /positions."
-        return (f"Bought {res['qty']:.6g} {base} at ${res['avg_price']:,.4f}. "
-                f"The bot keeps the stop at ${self.open_positions[symbol]['stop_loss']:,.4f}.")
+            return f"Binance did not confirm the buy ({str(e)[:100]}). Check /orders before trying again."
+        if st is None:
+            return "Binance did not accept the buy order. Check /orders before trying again."
+        st.update(manual=True, buy=b, stop_loss=b['stop'], take_profit=b['target'] or 0.0,
+                  signal_type='manual', atr=b['atr'] or 0.0)
+        self.pending_entries[symbol] = st
+        self._save_pending()
+        logger.info(f"🛒 Manual buy {symbol}: limit {qty} @ {st['price']} (at the spread)")
+        self._manage_pending_entries()                     # it may have filled at once
+        if symbol not in self.pending_entries:
+            pos = self.open_positions.get(symbol)
+            return (f"Bought {base}. The bot keeps the stop at ${pos['stop_loss']:,.4f}." if pos
+                    else f"The buy of {base} did not fill. See /orders.")
+        cap = cap_ref * (1 + om.entry_max_chase_pct)
+        return (f"Buying {qty:.6g} {base} with a limit order at ${st['price']:,.4f} (the middle of the spread). "
+                f"It moves toward the ask every {om.entry_step_seconds:.0f}s, never above ${cap:,.4f}, and is "
+                f"cancelled if it has not filled after {len(om.entry_fractions)} tries. The stop goes on when it fills.")
 
     def _manage_virtual_buys(self):
-        """Virtual waiting buys: buy at MARKET once the ask reaches the price; drop cancelled ones."""
+        """Virtual waiting buys: limit buy at the spread once the ask reaches the price; drop expired ones."""
         om = self.order_manager
         for key, b in list(self.waiting_buys.items()):
             if not b.get('virtual'):
@@ -1340,7 +1355,7 @@ class TradingEngine:
             del self.waiting_buys[key]                        # first: a failed buy must not repeat every 10s
             self._save_pending()
             text = self._fill_virtual_buy(symbol, b)
-            if not text.startswith('Bought'):
+            if not text.startswith(('Bought', 'Buying')):
                 self._notify(f"⚠️ Your buy of <b>{symbol}</b> at ${b['price']:,.4f} was reached, but: {text}")
 
     def cancel_virtual_buy(self, key: str) -> str:
@@ -1433,6 +1448,64 @@ class TradingEngine:
         self._notify(f"🛒 <b>Bought {qty:.6g} {symbol}</b> at ${avg:,.4f}\n{stop_on}")
         return True
 
+    def set_sell_target(self, symbol: str, price: float, amount: Optional[float] = None) -> str:
+        """Virtual mode's /limitsell: remember a price at which the bot sells `amount` coins (None or
+        more than held = the whole position) with a limit order at the spread. Nothing is placed on Binance
+        until then."""
+        om = self.order_manager
+        with self._lock:
+            pos = self.open_positions.get(symbol)
+            if not pos or not om:
+                return (f"No managed position in {symbol}. Use /holdings to see your coins and "
+                        f"/adopt to let the bot manage them.")
+            now = om.last_price(symbol)
+            if not price > now:
+                return (f"${price:,.4f} is not above the current price (${now:,.4f}). "
+                        f"To sell now, use the Sell buttons in /positions.")
+            held = pos['amount']
+            whole = amount is None or amount >= held * 0.999
+            qty = held if whole else om.round_qty_down(symbol, amount)
+            if not whole:
+                smallest = om.min_notional(symbol) * 1.1
+                if qty * price < smallest:
+                    return f"That amount is too small for Binance to accept (minimum about ${smallest:,.2f})."
+                if (held - qty) * min(price, pos.get('stop_loss') or price) < smallest:
+                    whole, qty = True, held                    # the rest would be unsellable dust
+            pos['sell_target'] = {'price': float(price), 'qty': None if whole else float(qty),
+                                  'set_at': datetime.now().isoformat()}
+            save_positions_to_file(self.open_positions)
+        what = f"all {held:.6g}" if whole else f"{qty:.6g} of your {held:.6g}"
+        note = (" (that is the whole position: Binance took its fee in coins, so you hold a bit less "
+                "than you bought)" if amount is not None and whole and amount > held * 1.0000001 else "")
+        return (f"I will sell {what} {symbol.split('/')[0]}{note} with a limit order at the spread when the price reaches "
+                f"${price:,.4f} ({(price / now - 1) * 100:+.1f}% from now). Nothing is placed on Binance "
+                f"and the stop stays as it is. Cancel with /limitsell {symbol} cancel.")
+
+    def cancel_sell_target(self, symbol: str) -> str:
+        with self._lock:
+            pos = self.open_positions.get(symbol)
+            if not pos or not pos.pop('sell_target', None):
+                return f"There is no sell target on {symbol}."
+            save_positions_to_file(self.open_positions)
+        return f"Sell target on {symbol} cancelled. The stop stays as it is."
+
+    def _check_sell_target(self, symbol: str, price: float) -> bool:
+        """Virtual mode: the price reached the user's /limitsell price. True = a sale was started."""
+        pos = self.open_positions.get(symbol)
+        tgt = (pos or {}).get('sell_target')
+        if not tgt or price < tgt['price'] or symbol in self.pending_exits:
+            return False
+        logger.warning(f"🧠 {symbol}: price {price} reached your sell target {tgt['price']} - limit sell at the spread")
+        qty = tgt.get('qty')
+        if not qty or qty >= pos['amount'] * 0.999:
+            return self._begin_exit(symbol, 'limit_sell')   # on failure the target stays: retried
+        pos.pop('sell_target', None)                       # before selling, so it can never run twice
+        save_positions_to_file(self.open_positions)
+        text = self.sell_part(symbol, qty / pos['amount'])
+        self._notify(f"🎯 <b>{symbol}</b> reached your sell price ${tgt['price']:,.4f}. "
+                     + text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;'))
+        return True
+
     def sell_part(self, symbol: str, fraction: float = 0.5) -> str:
         """Sell part of a position at market and put the stop back under the rest."""
         om = self.order_manager
@@ -1452,6 +1525,18 @@ class TradingEngine:
                     return (f"{symbol}'s stop had just filled, so there is nothing to split." if res == 'done'
                             else f"Could not move the stop on {symbol}, so nothing was sold. Try again.")
                 pos['oco'] = None
+            if self.virtual:
+                try:
+                    st = om.start_exit(symbol, qty, urgent=False)
+                except Exception as e:
+                    logger.error(f"❌ Partial sell {symbol}: {e}")
+                    self._place_protection(symbol)
+                    return f"Binance did not accept the sell order ({str(e)[:80]}). Nothing was sold."
+                self.pending_exits[symbol] = {'st': st, 'reason': 'manual_partial', 'partial': True}
+                self._save_pending()
+                return (f"Selling {qty:.6g} {symbol.split('/')[0]} with a limit order at ${st.get('price', price):,.4f} "
+                        f"(the middle of the spread), moved toward the bid until it is sold. The stop goes "
+                        f"back on the rest when it is done.")
             sold, problem = None, ''
             try:
                 sold = om.market_sell(symbol, qty)
@@ -1591,8 +1676,13 @@ class TradingEngine:
 
     @property
     def virtual(self) -> bool:
-        """True when stops, targets, entries, exits and waiting buys are kept by the bot (no resting orders)."""
-        return bool(self.order_manager) and bool(getattr(self, 'virtual_orders', False))
+        """True when stops, targets, entries, exits and waiting buys are kept by the bot: nothing rests on
+        the exchange until a price is reached, and then it trades with LIMIT orders at the spread (never
+        market). Reading it also puts the order manager in that style."""
+        v = bool(self.order_manager) and bool(getattr(self, 'virtual_orders', False))
+        if self.order_manager is not None:
+            self.order_manager.limit_only = v
+        return v
 
     @property
     def shorts_enabled(self) -> bool:
@@ -1615,8 +1705,7 @@ class TradingEngine:
                             stop_loss: float, take_profit: float,
                             signal_type: str, atr: float) -> bool:
         om = self.order_manager
-        if self.virtual:
-            return self._market_entry(symbol, signal_price, units, stop_loss, take_profit, signal_type, atr)
+        self.virtual                                   # limit-only style when virtual
         with self._lock:
             try:
                 qty = om.round_qty_down(symbol, units)
@@ -1641,39 +1730,12 @@ class TradingEngine:
                      f"🛑 Stop: <code>${stop_loss:.4f}</code>  🎯 Target: <code>${take_profit:.4f}</code>")
         return True
 
-    def _market_entry(self, symbol: str, signal_price: float, units: float, stop_loss: float,
-                      take_profit: float, signal_type: str, atr: float) -> bool:
-        """Virtual mode: buy at MARKET now, unless the price already ran away from the signal."""
-        om = self.order_manager
-        with self._lock:
-            try:
-                qty = om.round_qty_down(symbol, units)
-                if qty <= 0 or qty * signal_price < om.min_notional(symbol):
-                    logger.warning(f"⚠️ {symbol}: order too small after rounding ({qty})")
-                    return False
-                ask = om.book(symbol)[1]
-                cap = signal_price * (1 + om.entry_max_chase_pct)
-                if ask > cap:
-                    logger.info(f"⏭️ {symbol}: ask {ask} is above the entry cap {cap:.6f} - not chasing it")
-                    return False
-                res = om.market_buy(symbol, qty)
-            except Exception as e:
-                logger.error(f"❌ Market entry for {symbol} failed: {e}")
-                return False
-            if not res or res['qty'] <= 0:
-                logger.warning(f"⚠️ {symbol}: market buy filled nothing")
-                return False
-            st = {'signal_price': float(signal_price), 'stop_loss': float(stop_loss),
-                  'take_profit': float(take_profit or 0.0), 'signal_type': signal_type or 'unknown',
-                  'atr': float(atr or 0.0)}
-            self._register_filled_entry(symbol, st, res)
-        return True
-
     def manage_orders(self):
         """Advance entries, exits and exchange-side stops. Safe to call every minute."""
         if not self.order_manager:
             return
         self.order_manager.maybe_sync_clock()      # keeps signed requests inside Binance's time window
+        self.virtual                               # sets the order manager's style
         with self._lock:
             for step in (self._manage_pending_entries, self._manage_pending_exits, self._manage_waiting_buys,
                          self._manage_oco_protection, self.sync_manual_positions):
@@ -1695,11 +1757,34 @@ class TradingEngine:
                 continue
             del self.pending_entries[symbol]
             self._save_pending()
-            if res['status'] == 'filled':
+            if st.get('manual'):
+                self._finish_manual_entry(symbol, st, res)
+            elif res['status'] == 'filled':
                 self._register_filled_entry(symbol, st, res)
             else:
                 logger.info(f"⌛ {symbol}: entry not filled - cancelled, no position opened")
                 self._notify(f"⌛ Entry not filled for <b>{symbol}</b> - order cancelled")
+
+    def _finish_manual_entry(self, symbol: str, st: dict, res: dict):
+        """A manual buy's limit orders are done (virtual mode)."""
+        b = st['buy']
+        if res['status'] == 'filled' and res['qty'] > 0:
+            if not self._register_manual_fill(symbol, res['qty'], res['avg_price'], b):
+                logger.error(f"❌ {symbol}: bought {res['qty']} but could not add it to the position")
+                self._notify(f"⚠️ Bought {res['qty']:.6g} <b>{symbol}</b> but could not add it to the position. "
+                             f"Check /positions.")
+            return
+        if b.get('key'):                                   # a buy at a price: wait for that price again
+            self.waiting_buys[b['key']] = b
+            self._save_pending()
+            logger.info(f"⌛ {symbol}: buy not filled at the spread - waiting for ${b['price']} again")
+            if not b.get('unfilled_notified'):
+                b['unfilled_notified'] = True
+                self._notify(f"⌛ Your buy of <b>{symbol}</b> did not fill at ${b['price']:,.4f} (the price moved). "
+                             f"I keep waiting for that price. Cancel it from /orders.")
+            return
+        self._notify(f"⌛ Your buy of <b>{symbol}</b> did not fill at the spread (the price moved up). "
+                     f"Nothing was bought.")
 
     def _register_filled_entry(self, symbol: str, st: dict, res: dict):
         fill, qty, sp = res['avg_price'], res['qty'], st['signal_price']
@@ -1810,7 +1895,7 @@ class TradingEngine:
             logger.error(f"❌ {symbol}: market fallback sold nothing - will retry")
 
     def _check_virtual_stop(self, symbol: str, price: Optional[float] = None) -> bool:
-        """Virtual mode: sell at MARKET once price reaches the bot's stop or target. True = exit started."""
+        """Virtual mode: start a limit sell at the spread once price reaches the bot's stop or target."""
         pos = self.open_positions.get(symbol)
         if not pos or symbol in self.pending_exits or (pos.get('oco') or {}).get('kind') != 'virtual':
             return False
@@ -1825,11 +1910,13 @@ class TradingEngine:
                 return False
         if oco['stop'] and price <= oco['stop']:
             reason = 'trailing_stop' if pos.get('trailing_stop_active') else 'stop_loss'
+        elif pos.get('sell_target') and price >= pos['sell_target']['price']:
+            return self._check_sell_target(symbol, price)
         elif oco['target'] and price >= oco['target']:
             reason = 'take_profit'
         else:
             return False
-        logger.warning(f"🧠 {symbol}: price {price} reached the bot's {reason.replace('_', ' ')} - MARKET SELL")
+        logger.warning(f"🧠 {symbol}: price {price} reached the bot's {reason.replace('_', ' ')} - limit sell at the spread")
         return self._begin_exit(symbol, reason)
 
     def watch_virtual_orders(self):
@@ -1837,6 +1924,11 @@ class TradingEngine:
         if not self.virtual:
             return
         with self._lock:
+            for step in (self._manage_pending_entries, self._manage_pending_exits):
+                try:
+                    step()
+                except Exception as e:
+                    logger.error(f"❌ watch/{step.__name__}: {e}")
             for symbol, pos in list(self.open_positions.items()):
                 if pos.get('side') == 'long' and pos.get('mode', self.trading_mode) == self.trading_mode:
                     try:
@@ -1943,11 +2035,31 @@ class TradingEngine:
             self._save_pending()
             if symbol not in self.open_positions:
                 continue
+            if ex.get('partial'):
+                self._finish_partial_exit(symbol, ex, res)
+                continue
             if res['qty'] > 0:
                 self._finalize_close(symbol, res['avg_price'], ex['reason'], qty=res['qty'])
             else:
                 logger.warning(f"⚠️ {symbol}: nothing left to sell (dust) - closing record")
                 self._finalize_close(symbol, om.last_price(symbol), ex['reason'] + '_dust')
+
+    def _finish_partial_exit(self, symbol: str, ex: dict, res: dict):
+        pos = self.open_positions[symbol]
+        sold, got = res['qty'], res['avg_price']
+        if sold > 0:
+            entry = pos['entry_price']
+            pos['amount'] = max(0.0, pos['amount'] - sold)
+            pos['value'] = pos['amount'] * got
+            add_trade({'symbol': symbol, 'action': 'close', 'side': 'long', 'amount': sold,
+                       'entry_price': entry, 'exit_price': got, 'pnl': (got - entry) * sold,
+                       'pnl_pct': (got / entry - 1) * 100, 'reason': ex['reason'], 'mode': self.trading_mode,
+                       'signal_type': pos.get('signal_type', 'unknown'), 'quote_currency': symbol.split('/')[1]})
+        save_positions_to_file(self.open_positions)
+        self._place_protection(symbol)
+        self._notify(f"✂️ Sold {sold:.6g} <b>{symbol}</b> at ${got:,.4f}, {pos['amount']:.6g} left. "
+                     f"The stop is on the rest." if sold > 0 else
+                     f"⚠️ Nothing of <b>{symbol}</b> was sold. The stop is on the position.")
 
     def _begin_exit(self, symbol: str, reason: str) -> bool:
         """Start a non-blocking exit: cancel the OCO, then limit sell (market fallback)."""
@@ -1965,57 +2077,32 @@ class TradingEngine:
                     return True                        # already filled - settled next cycle
                 if result == 'error':
                     return False
-                if self.virtual:
-                    pos['oco_was'] = oco          # restored if the market sell fails, so it is retried
                 pos['oco'] = None
-            if self.virtual:
-                return self._market_exit(symbol, reason)
+            virtual = self.virtual                 # sets the limit-only style
             try:
                 qty = om.sellable_qty(symbol, pos['amount'])
                 if qty <= 0:
-                    logger.error(f"❌ {symbol}: no sellable balance for exit ({reason})")
-                    return False
+                    if virtual and om.round_qty_down(symbol, pos['amount']) * om.last_price(symbol) \
+                            < om.min_notional(symbol):
+                        logger.warning(f"⚠️ {symbol}: nothing left to sell (dust) - closing record")
+                        self._finalize_close(symbol, om.last_price(symbol), reason + '_dust')
+                        return True
+                    raise RuntimeError('no sellable balance')
                 st = om.start_exit(symbol, qty, urgent=reason in self.URGENT_EXITS)
             except Exception as e:
-                logger.error(f"❌ Could not start exit for {symbol}: {e}")
+                logger.error(f"❌ Could not start exit for {symbol} ({reason}): {e}")
+                if virtual and oco:
+                    pos['oco'] = oco               # keep watching: the next check tries again
+                    save_positions_to_file(self.open_positions)
+                    if not pos.get('sell_failed_notified'):
+                        pos['sell_failed_notified'] = True
+                        self._notify(f"🚨 <b>{symbol}</b>: could not sell ({reason}): {str(e)[:120]}. I keep trying.")
                 return False
+            pos.pop('sell_failed_notified', None)
             self.pending_exits[symbol] = {'st': st, 'reason': reason}
             self._save_pending()
         logger.info(f"📤 Exit started for {symbol} ({reason})")
         return True
-
-    def _market_exit(self, symbol: str, reason: str) -> bool:
-        """Virtual mode: sell the whole position at MARKET now and record the close."""
-        om = self.order_manager
-        pos = self.open_positions[symbol]
-        old = pos.pop('oco_was', None)
-        sold, problem = None, ''
-        try:
-            sold = om.market_sell(symbol, pos['amount'])
-        except Exception as e:
-            problem = f"{type(e).__name__}(code={getattr(e, 'code', None)}): {e}"
-        if sold and sold['qty'] > 0:
-            pos.pop('sell_failed_notified', None)
-            self._finalize_close(symbol, sold['avg_price'], reason, qty=sold['qty'])
-            return True
-        if not problem:                                 # nothing sellable: dust, or the coins are gone
-            try:
-                price = om.last_price(symbol)
-                if om.sellable_qty(symbol, pos['amount']) <= 0:
-                    logger.warning(f"⚠️ {symbol}: nothing left to sell (dust) - closing record")
-                    self._finalize_close(symbol, price, reason + '_dust')
-                    return True
-            except Exception as e:
-                problem = str(e)
-        if old and symbol in self.open_positions:
-            pos['oco'] = old                            # keep watching: the next check tries again
-        save_positions_to_file(self.open_positions)
-        logger.error(f"❌ {symbol}: market sell ({reason}) failed: {problem or 'nothing filled'} - retrying")
-        if not pos.get('sell_failed_notified'):
-            pos['sell_failed_notified'] = True
-            self._notify(f"🚨 <b>{symbol}</b>: could not sell ({reason}): {(problem or 'nothing filled')[:120]}. "
-                         f"I keep trying.")
-        return False
 
     def _handle_exit_signal(self, symbol: str, position: Dict, price: float, reason: str):
         """An exit rule fired for a live spot long (called from check_stop_losses)."""
@@ -2079,8 +2166,10 @@ class TradingEngine:
             # Round to step size
             # quantity must be: step_size * N where N is integer
             steps = quantity / step_size
-            rounded_steps = round(steps)  # Round to nearest integer
-            adjusted_qty = rounded_steps * step_size
+            # DOWN, never up: rounding up can ask for more coins than the account holds (-2010)
+            rounded_steps = int(steps + 1e-9)
+            decimals = max(0, len(f"{step_size:.10f}".rstrip('0').split('.')[1]))
+            adjusted_qty = round(rounded_steps * step_size, decimals)
             
             # Ensure we don't go below minimum after rounding
             if adjusted_qty < min_qty:
@@ -2148,6 +2237,13 @@ class TradingEngine:
                 try:
                     binance_symbol = symbol.replace('/', '')
                     
+                    if side == 'sell':          # never ask for more than is free (fee taken in coins: -2010)
+                        bal = self.binance_client.get_asset_balance(asset=symbol.split('/')[0]) or {}
+                        free = float(bal.get('free') or 0.0)
+                        if quantity > free:
+                            logger.info(f"🔄 Sell amount {quantity} capped to the free balance {free}")
+                            quantity = free
+
                     # VALIDATE AND ADJUST QUANTITY
                     is_valid, adjusted_qty, error = self.validate_and_adjust_order(symbol, quantity)
                     if not is_valid:

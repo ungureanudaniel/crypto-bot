@@ -116,7 +116,7 @@ def virtual() -> bool:
 
 def exit_style(urgent: bool) -> str:
     if virtual():
-        return 'market sell now'
+        return 'limit order at the spread, moved toward the bid until sold (no market orders)'
     return 'limit at the bid, market after 45s' if urgent else 'limit orders, market fallback after 3 min'
 
 
@@ -126,6 +126,10 @@ def protection_label(pos: dict) -> str:
         return "⚠️ no stop"
     if p.get('kind') == 'virtual':
         tgt = f", target {price_fmt(p['target'])}" if p.get('target') else ''
+        st = pos.get('sell_target')
+        if st:
+            part = f"{st['qty']:.6g} coins" if st.get('qty') else 'all'
+            tgt += f", sell {part} @ {price_fmt(st['price'])}"
         return f"🧠 bot stop @ {price_fmt(p.get('stop'))}{tgt} (not on Binance)"
     kind = 'stop' if p.get('kind') == 'stop' else 'stop + target'
     return f"🛡️ exchange {kind} @ {price_fmt(p.get('stop'))}"
@@ -212,8 +216,9 @@ def build_status() -> str:
         if bare:
             lines.append(f"⚠️ No stop on: {esc(', '.join(bare))}")
         if virtual():
-            lines.append("🧠 Orders are kept by the bot: nothing waits on Binance, it sells and buys at market "
-                         "when the price gets there. Positions are unprotected while the bot is down.")
+            lines.append("🧠 Orders are kept by the bot: nothing waits on Binance until the price gets there, "
+                         "then it trades with limit orders at the spread (never market). "
+                         "Positions are unprotected while the bot is down.")
     return '\n'.join(lines)
 
 
@@ -311,7 +316,8 @@ def build_orders(orders: List[dict] = (), error: str = '') -> str:
             lines.append(f"• {esc(sym)} {st['qty']} @ {price_fmt(st.get('price'))} "
                          f"(step {st.get('step', 0) + 1}, {age(now - st.get('created_at', now))})")
     if e.pending_exits:
-        lines.append("\n<b>Exits in progress</b> (limit sell, market fallback)")
+        lines.append("\n<b>Exits in progress</b> " + ("(limit sell at the spread, follows the bid until sold)"
+                                                     if virtual() else "(limit sell, market fallback)"))
         for sym, ex in e.pending_exits.items():
             st = ex['st']
             lines.append(f"• {esc(sym)} {esc(ex['reason'])}{' (urgent)' if st.get('urgent') else ''} "
@@ -324,9 +330,16 @@ def build_orders(orders: List[dict] = (), error: str = '') -> str:
             tgt = f", target {price_fmt(o['target'])}" if o.get('target') else ''
             where = ' - kept by the bot' if o.get('kind') == 'virtual' else f" (limit {price_fmt(o.get('limit'))}) - on Binance"
             lines.append(f"• {esc(sym)} stop {price_fmt(o.get('stop'))}{tgt}{where}")
+    sells = [(s, p['sell_target']) for s, p in e.open_positions.items() if p.get('sell_target')]
+    if sells:
+        lines.append("\n<b>Sells waiting for a price</b> (kept by the bot, limit sell at the spread when the price gets there)")
+        for sym, st in sells:
+            part = f"{st['qty']:.6g} coins" if st.get('qty') else 'all'
+            lines.append(f"• {esc(sym)} sell {part} @ {price_fmt(st['price'])} "
+                         f"(cancel: /limitsell {esc(sym)} cancel)")
     vb = virtual_buys()
     if vb:
-        lines.append("\n<b>Buys waiting for a price</b> (kept by the bot, market buy when the ask gets there)")
+        lines.append("\n<b>Buys waiting for a price</b> (kept by the bot, limit buy at the spread when the ask gets there)")
         for _, b in vb:
             lines.append(f"• {esc(b['symbol'])} {b['qty']:.6g} @ {price_fmt(b['price'])}, stop {price_fmt(b['stop'])} "
                          f"({age(now - b.get('created_at', now))})")
@@ -473,11 +486,12 @@ def position_menu(symbol: str) -> tuple:
         return f"🔚 <b>{esc(symbol)}</b> is already being sold.", None
     flat, now = symbol.replace('/', ''), int(time.time())
     if virtual():
-        rows = [_button("💰 Sell all now (market)", 'fast', flat, now)]
+        rows = [_button("💰 Sell all now (limit at the spread)", 'fast', flat, now)]
     else:
         rows = [_button("💰 Sell all (limit, market after 3 min)", 'sell', flat, now),
                 _button("🚨 Sell all fast (market after 45s)", 'fast', flat, now)]
-    rows.append(_button("✂️ Sell half now (market)", 'half', flat, now))
+    rows.append(_button("✂️ Sell half now (limit at the spread)" if virtual() else "✂️ Sell half now (market)",
+                        'half', flat, now))
     if engine.order_manager and pos['stop_loss'] < engine.breakeven_price(symbol) \
             and engine.order_manager.last_price(symbol) >= engine.breakeven_price(symbol) * 1.002:
         rows.append(_button("🔒 Move the stop to my entry price", 'even', flat, now))
@@ -837,7 +851,7 @@ def buy_preview(symbol: str, usd: float, price: Optional[float], stop: Optional[
     equity = engine._current_equity()
     share = f", {pv['loss'] / equity * 100:.1f}% of your account" if equity else ''
     if pv['waiting'] and virtual():
-        when = (f"⏳ The bot buys at market when the price reaches ${price_fmt(pv['price'])} "
+        when = (f"⏳ The bot buys with a limit order at the spread when the price reaches ${price_fmt(pv['price'])} "
                 f"({(pv['price'] / pv['now'] - 1) * 100:+.1f}% from now). Nothing is placed on Binance until then")
     elif pv['waiting']:
         when = (f"⏳ Waits at ${price_fmt(pv['price'])} ({(pv['price'] / pv['now'] - 1) * 100:+.1f}% from now) until it fills "
@@ -1057,6 +1071,48 @@ async def cmd_setstop(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply(update, "Give the stop as a price (<code>2450</code>) or a percentage below the price (<code>5%</code>).")
 
 
+LIMITSELL_USAGE = ("Usage: <code>/limitsell SYMBOL AMOUNT PRICE</code>, <code>/limitsell SYMBOL all PRICE</code> "
+                   "or <code>/limitsell SYMBOL PRICE</code> (all), and <code>/limitsell SYMBOL cancel</code>\n"
+                   "Example: <code>/limitsell BTC/USDC all 52000</code>")
+
+
+async def cmd_limitsell(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Sell when the price reaches a level. In virtual mode the bot keeps it and sells with a limit order at the spread;
+    otherwise a limit sell is placed on Binance (capped at the free balance)."""
+    a = context.args or []
+    symbol = parse_symbol(a[0]) if a else None
+    if not a or symbol is None:
+        await reply(update, (f"Unknown symbol {esc(a[0])}.\n" if a else '') + LIMITSELL_USAGE)
+        return
+    if len(a) == 2 and a[1].lower() in ('cancel', 'off', 'remove'):
+        await reply(update, esc(await asyncio.to_thread(engine.cancel_sell_target, symbol)))
+        return
+    try:
+        if len(a) == 2:
+            amount, price = None, float(a[1].replace(',', ''))
+        elif len(a) >= 3:
+            amount = None if a[1].lower() in ('all', 'max') else float(a[1].replace(',', ''))
+            price = float(a[2].replace(',', ''))
+        else:
+            raise ValueError
+        if not price > 0 or (amount is not None and not amount > 0):
+            raise ValueError
+    except ValueError:
+        await reply(update, LIMITSELL_USAGE)
+        return
+
+    def work() -> str:
+        if virtual():
+            return engine.set_sell_target(symbol, price, amount)
+        qty = amount if amount is not None else (engine.open_positions.get(symbol) or {}).get('amount', 0.0)
+        if not qty:
+            return f"No managed position in {symbol}: give the amount to sell."
+        ok, msg = engine.place_manual_limit_order(symbol=symbol, side='sell', quantity=qty, price=price)
+        return (f"Limit sell placed on Binance: {symbol} at ${price:,.4f}. {msg}" if ok else f"Failed: {msg}")
+
+    await reply(update, esc(await asyncio.to_thread(work)))
+
+
 # (command, description shown in Telegram's menu)
 MENU_COMMANDS = [
     ('status', 'Dashboard: mode, gate, breaker, equity'),
@@ -1074,6 +1130,7 @@ MENU_COMMANDS = [
     ('holdings', 'Coins in the account: managed or not'),
     ('adopt', 'Protect coins you already hold'),
     ('setstop', 'Move a stop: /setstop SYMBOL PRICE'),
+    ('limitsell', 'Sell when the price reaches: /limitsell SYMBOL all PRICE'),
     ('release', 'Stop managing a position'),
     ('close', 'Close a position or order: /close SYMBOL or ID'),
     ('closeall', 'Close everything (orderly)'),
@@ -1099,6 +1156,7 @@ Buy on the exchange as usual: within ~2 min the bot adopts new coins, works out 
 /holdings - what is managed and what is not
 /adopt SYMBOL - protect coins you already hold
 /setstop SYMBOL PRICE|% - move the stop (up or down)
+/limitsell SYMBOL AMOUNT|all PRICE - sell when the price reaches PRICE (/limitsell SYMBOL cancel)
 /release SYMBOL - stop managing it (cancels its stop so you can sell by hand)
 /ignore SYMBOL - never adopt what is in the account now
 
@@ -1115,7 +1173,6 @@ Buy on the exchange as usual: within ~2 min the bot adopts new coins, works out 
 
 <b>Manual trading</b> (older commands, unchanged)
 /scan  /execute SYMBOL  /executeall
-/limitsell SYMBOL AMOUNT PRICE
 /price SYMBOL  /balance  /summary  /syncpositions
 
 Only this chat can use the bot. Dangerous commands ask for confirmation."""
@@ -1139,7 +1196,7 @@ HANDLERS = [
     (['close'], cmd_close), (['closeall'], cmd_closeall),
     (['trade'], cmd_trade), (['buy'], cmd_buy), (['limitbuy'], cmd_limitbuy),
     (['holdings'], cmd_holdings), (['adopt'], cmd_adopt), (['ignore'], cmd_ignore),
-    (['release'], cmd_release), (['setstop'], cmd_setstop),
+    (['release'], cmd_release), (['setstop'], cmd_setstop), (['limitsell'], cmd_limitsell),
     (['sellall'], cmd_sellall), (['stop'], cmd_stop),
 ]
 
